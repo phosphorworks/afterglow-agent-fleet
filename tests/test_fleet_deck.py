@@ -99,10 +99,10 @@ def nocti_panel_snapshot():
                     "id": "T-8",
                     "state": "open",
                     "state_words": "open",
-                    "umbrella": "ScarletNX",
+                    "umbrella": "example-org",
                     "bot": "",
                     "request": "Fix login retry backoff",
-                    "directory": "/home/user/Projects/ScarletNX/web",
+                    "directory": "/tmp/example-org/web",
                     "spawn_state": "pending",
                     "worker_pane": 0,
                 },
@@ -113,7 +113,7 @@ def nocti_panel_snapshot():
                     "umbrella": "phosphor-works",
                     "bot": "nocti",
                     "request": "Agent Fleet UX overhaul",
-                    "directory": "/home/user/Projects/phosphor-works/.worktrees/ws136/workspace",
+                    "directory": "/tmp/phosphor-works/.worktrees/ws136/workspace",
                     "worker_pane": 14,
                     "spawn_state": "running",
                 },
@@ -161,7 +161,7 @@ class FleetDeckTest(unittest.TestCase):
         self.assertEqual(len(lines), 28)
         rendered = "\n".join(lines)
         self.assertIn("T-8", rendered)
-        self.assertIn("ScarletNX", rendered)
+        self.assertIn("example-org", rendered)
         self.assertIn("Fix login retry backoff", rendered)
         self.assertIn("Auto-spawn: ON", rendered)
 
