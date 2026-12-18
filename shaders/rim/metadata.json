@@ -1,0 +1,62 @@
+{
+    "id": "agent-fleet.rim",
+    "name": "Agent Fleet Rim",
+    "category": "Status",
+    "description": "Draws a line at the edge of each agent pane in the theme color of the agent's state: working, blocked, done or error. The line is bright when the state changes and then settles. An idle pane has no line.",
+    "author": "afterglow",
+    "version": "1.0",
+    "fragmentShader": "effect.frag",
+    "settleSeconds": 3.0,
+    "parameters": [
+        {
+            "id": "rimWidth",
+            "name": "Rim width",
+            "group": "Rim",
+            "type": "float",
+            "default": 1.5,
+            "min": 0.5,
+            "max": 8.0,
+            "unit": "px"
+        },
+        {
+            "id": "glowReach",
+            "name": "Inner glow reach",
+            "group": "Rim",
+            "type": "float",
+            "default": 16.0,
+            "min": 4.0,
+            "max": 96.0,
+            "unit": "px"
+        },
+        {
+            "id": "strength",
+            "name": "Strength",
+            "group": "Rim",
+            "type": "float",
+            "default": 0.75,
+            "min": 0.0,
+            "max": 2.0
+        },
+        {
+            "id": "channel",
+            "name": "Signal channel of the agent state",
+            "group": "Signal",
+            "type": "int",
+            "default": 6,
+            "min": 0,
+            "max": 7
+        }
+    ],
+    "presets": {
+        "Subtle": {
+            "rimWidth": 1.5,
+            "glowReach": 12.0,
+            "strength": 0.45
+        },
+        "Vivid": {
+            "rimWidth": 3.5,
+            "glowReach": 36.0,
+            "strength": 1.25
+        }
+    }
+}

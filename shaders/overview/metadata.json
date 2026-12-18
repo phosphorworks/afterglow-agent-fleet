@@ -1,0 +1,31 @@
+{
+    "id": "agent-fleet.overview",
+    "name": "Agent Fleet Overview",
+    "category": "Overview",
+    "description": "In the pane overview, each tab becomes a small picture of its panes, each pane in its real place. The panes stay live and show the status header of each agent. The highlighted pane lifts a little, and its rim and halo carry a gradient of the theme colors.",
+    "author": "afterglow",
+    "version": "1.0",
+    "fragmentShader": "effect.frag",
+    "overviewNavigation": "direction",
+    "parameters": [
+        {"id": "margin", "name": "Margin (share of the area of the cards)", "group": "Layout", "type": "float", "default": 0.05, "min": 0.0, "max": 0.3},
+        {"id": "tabGap", "name": "Gap between tabs (share of a tab)", "group": "Layout", "type": "float", "default": 0.06, "min": 0.0, "max": 0.4},
+        {"id": "gap", "name": "Gap between panes", "group": "Layout", "type": "float", "default": 14.0, "min": 0.0, "max": 32.0, "unit": "px"},
+        {"id": "corner", "name": "Corner radius", "group": "Layout", "type": "float", "default": 8.0, "min": 0.0, "max": 32.0, "unit": "px"},
+        {"id": "lift", "name": "Lift of the highlighted pane, up to the gap", "group": "Layout", "type": "float", "default": 0.025, "min": 0.0, "max": 0.2},
+
+        {"id": "otherBrightness", "name": "Brightness of other panes", "group": "Panes", "type": "float", "default": 0.74, "min": 0.2, "max": 1.0},
+        {"id": "outline", "name": "Outline of other panes", "group": "Panes", "type": "float", "default": 0.22, "min": 0.0, "max": 1.0},
+        {"id": "numbers", "name": "Pane numbers", "group": "Panes", "type": "bool", "default": true},
+        {"id": "backdropDim", "name": "Backdrop dimming", "group": "Panes", "type": "float", "default": 0.82, "min": 0.0, "max": 1.0},
+
+        {"id": "rim", "name": "Rim line", "group": "Rim", "type": "float", "default": 1.0, "min": 0.0, "max": 1.0},
+        {"id": "rimWidth", "name": "Rim line width", "group": "Rim", "type": "float", "default": 2.0, "min": 0.5, "max": 8.0, "unit": "px"},
+        {"id": "glow", "name": "Rim glow", "group": "Rim", "type": "float", "default": 0.28, "min": 0.0, "max": 2.0},
+        {"id": "reach", "name": "Rim glow reach", "group": "Rim", "type": "float", "default": 22.0, "min": 4.0, "max": 200.0, "unit": "px"}
+    ],
+    "presets": {
+        "Subtle": {"glow": 0.15, "lift": 0.01, "otherBrightness": 0.85},
+        "Bright": {"glow": 0.75, "otherBrightness": 0.65}
+    }
+}

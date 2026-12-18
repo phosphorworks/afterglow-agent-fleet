@@ -1,0 +1,69 @@
+# SPDX-FileCopyrightText: 2026 Phosphor Works Team
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Validate package.json
+        run: |
+          python3 -I -c '
+          import json
+          import sys
+          from pathlib import Path
+
+          def fail(msg):
+              print(f"error: {msg}", file=sys.stderr)
+              sys.exit(1)
+
+          manifest = json.loads(Path("package.json").read_text(encoding="utf-8"))
+          pkg_id = manifest.get("id")
+          if pkg_id != "agent-fleet":
+              fail(f"unexpected package id: {pkg_id!r}")
+          modules = manifest.get("modules") or {}
+          entry = manifest.get("entry")
+          if entry not in modules:
+              fail(f"entry {entry!r} not in modules")
+          for name, rel in modules.items():
+              if not Path(rel).is_file():
+                  fail(f"missing module {name}: {rel}")
+          for name, rel in (manifest.get("assets") or {}).items():
+              if not Path(rel).is_file():
+                  fail(f"missing asset {name}: {rel}")
+          shaders = manifest.get("shaders") or {}
+          shader_path = shaders.get("path")
+          if shader_path and not Path(shader_path).is_dir():
+              fail(f"missing shaders path: {shader_path}")
+          '
+      - name: Run Python test suite
+        run: python3 -I -m unittest discover -s tests -p 'test_*.py' -v
+      - name: Check SPDX license headers
+        run: |
+          python3 -I -c '
+          import sys
+          from pathlib import Path
+
+          skip = {".git", "LICENSES", "__pycache__"}
+          missing = []
+          for p in Path(".").rglob("*"):
+              if any(part in skip for part in p.parts) or not p.is_file():
+                  continue
+              if p.suffix in {".luau", ".py", ".sh", ".glsl", ".frag", ".vert", ".md", ".yml", ".toml"}:
+                  head = p.read_text(encoding="utf-8", errors="ignore")[:1200]
+                  if "SPDX-FileCopyrightText:" not in head or "SPDX-License-Identifier:" not in head:
+                      missing.append(str(p))
+          if missing:
+              print("missing SPDX headers:\n" + "\n".join(missing), file=sys.stderr)
+              sys.exit(1)
+          '

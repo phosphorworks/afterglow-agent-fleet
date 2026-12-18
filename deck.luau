@@ -1,0 +1,849 @@
+-- SPDX-FileCopyrightText: 2026 Phosphor Works Team
+-- SPDX-License-Identifier: GPL-3.0-or-later
+
+-- Mission Control Fleet Deck overlay, unified panel provider polling, and
+-- task queue auto-spawn dispatcher.
+local st = require("state")
+local extMod = require("external")
+local spawnMod = require("spawn")
+local reqMod = require("requests")
+local triageMod = require("triage")
+local json = require("json")
+
+local M = {}
+
+local MaxLaunchPerDispatch = 3
+local WatchDebounceSeconds = 2
+local MaxSnapshotBytes = 58000
+
+export type PendingWorker = {
+    task_id: string,
+    title: string,
+    bot: string,
+    account: string,
+    umbrella: string,
+    label: string,
+    session: string?,
+}
+
+export type DeckState = {
+    auto_spawn: boolean,
+    panel_data: any?,
+    last_panel_run: number,
+    last_dispatch_run: number,
+    last_watch_trigger: number,
+    last_watch_sync: number,
+    watched_path: string,
+    panel_cmd_key: string,
+    dispatch_cmd_key: string,
+    panel_serial: number,
+    dispatch_serial: number,
+    dispatch_manual: boolean,
+    tab_scroll: { [number]: number? },
+    tab_first: { [number]: number },
+    sidebar_width: { [number]: number },
+    pending_workers: { [string]: PendingWorker },
+}
+
+function M.new(): DeckState
+    return {
+        auto_spawn = true,
+        panel_data = nil,
+        last_panel_run = -999,
+        last_dispatch_run = -999,
+        last_watch_trigger = -999,
+        last_watch_sync = -999,
+        watched_path = "",
+        panel_cmd_key = "",
+        dispatch_cmd_key = "",
+        panel_serial = 0,
+        dispatch_serial = 0,
+        dispatch_manual = false,
+        tab_scroll = {},
+        tab_first = {},
+        sidebar_width = {},
+        pending_workers = {},
+    }
+end
+
+function M.pruneWindows(ds: DeckState, liveWin: { [number]: boolean })
+    for wid in pairs(ds.tab_scroll) do
+        if not liveWin[wid] then
+            ds.tab_scroll[wid] = nil
+        end
+    end
+    for wid in pairs(ds.tab_first) do
+        if not liveWin[wid] then
+            ds.tab_first[wid] = nil
+        end
+    end
+    for wid in pairs(ds.sidebar_width) do
+        if not liveWin[wid] then
+            ds.sidebar_width[wid] = nil
+        end
+    end
+end
+
+local function argvKey(raw: any): string
+    local argv = extMod.argv(raw)
+    return argv and table.concat(argv, "\0") or ""
+end
+
+local function validToken(s: any, maxLen: number): string?
+    if type(s) ~= "string" or s == "" or #s > maxLen then
+        return nil
+    end
+    if not string.match(s, "^[%w_][%w_%-]*$") then
+        return nil
+    end
+    return s
+end
+
+local function validDir(s: any): string?
+    if type(s) ~= "string" or s == "" or #s > 4096 then
+        return nil
+    end
+    if string.sub(s, 1, 1) ~= "/" or string.find(s, "%c") then
+        return nil
+    end
+    return s
+end
+
+local function expandHome(path: string, home: string): string?
+    if path == "" or #path > 4096 or string.find(path, "%c") then
+        return nil
+    end
+    if path == "~" then
+        return (home ~= "" and string.sub(home, 1, 1) == "/") and home or nil
+    end
+    if string.sub(path, 1, 2) == "~/" then
+        if home == "" or string.sub(home, 1, 1) ~= "/" then
+            return nil
+        end
+        return home .. string.sub(path, 2)
+    end
+    if string.sub(path, 1, 1) ~= "/" then
+        return nil
+    end
+    return path
+end
+
+-- Cancels stale panel/dispatch jobs when their configured commands or auto_spawn change.
+function M.syncConfig(
+    ds: DeckState,
+    config: { [string]: any },
+    jobs: { [string]: number },
+    add: ({ any }, any?) -> boolean,
+    out: { any }
+)
+    local nextPanel = argvKey(config.panel_command)
+    if nextPanel ~= ds.panel_cmd_key then
+        if jobs.panel ~= nil then
+            add(out, afterglow.cancel("panel-cmd:" .. tostring(ds.panel_serial)))
+            jobs.panel = nil
+        end
+        ds.panel_serial += 1
+        ds.panel_cmd_key = nextPanel
+        ds.last_panel_run = -999
+        if nextPanel == "" then
+            ds.panel_data = nil
+        end
+    end
+    local nextDispatch = argvKey(config.dispatch_command)
+    local cancelAuto = not ds.auto_spawn and not ds.dispatch_manual and jobs.dispatch ~= nil
+    if nextDispatch ~= ds.dispatch_cmd_key or cancelAuto then
+        if jobs.dispatch ~= nil then
+            add(out, afterglow.cancel("dispatch-cmd:" .. tostring(ds.dispatch_serial)))
+            jobs.dispatch = nil
+        end
+        ds.dispatch_serial += 1
+        ds.dispatch_manual = false
+        ds.dispatch_cmd_key = nextDispatch
+        ds.last_dispatch_run = -999
+    end
+end
+
+function M.maybeRunPanel(
+    ds: DeckState,
+    config: { [string]: any },
+    jobs: { [string]: number },
+    tick: number,
+    jobRunning: (string) -> boolean,
+    addBackground: ({ any }, any) -> boolean,
+    out: { any },
+    force: boolean?
+)
+    local argv = extMod.argv(config.panel_command)
+    if not argv then
+        ds.panel_data = nil
+        return
+    end
+    if jobRunning("panel") then
+        if force then
+            ds.last_panel_run = -999
+        end
+        return
+    end
+    if not force and (tick - ds.last_panel_run) < config.panel_refresh_seconds then
+        return
+    end
+    local nextSerial = ds.panel_serial + 1
+    local effect = afterglow.exec("panel-cmd:" .. tostring(nextSerial), argv, { timeout_ms = extMod.TimeoutMs, max_bytes = extMod.MaxBytes })
+    if addBackground(out, effect) then
+        ds.panel_serial = nextSerial
+        ds.panel_cmd_key = argvKey(config.panel_command)
+        jobs.panel = tick
+        ds.last_panel_run = tick
+    elseif force then
+        ds.last_panel_run = -999
+    end
+end
+
+function M.syncWatch(
+    ds: DeckState,
+    config: { [string]: any },
+    packageHome: string,
+    add: ({ any }, any?) -> boolean,
+    addBackground: ({ any }, any) -> boolean,
+    out: { any },
+    tick: number?,
+    force: boolean?
+)
+    local raw = type(config.dispatch_watch) == "string" and config.dispatch_watch or ""
+    local wantPath = raw ~= "" and expandHome(raw, packageHome) or ""
+    if wantPath == nil then
+        wantPath = ""
+    end
+    if wantPath == ds.watched_path then
+        return
+    end
+    if ds.watched_path ~= "" then
+        add(out, afterglow.cancel("dispatch-watch"))
+        ds.watched_path = ""
+    end
+    if wantPath ~= "" then
+        local now = tick or 0
+        local interval = tonumber(config.dispatch_refresh_seconds) or 15
+        if not force and (now - ds.last_watch_sync) < interval then
+            return
+        end
+        ds.last_watch_sync = now
+        if addBackground(out, afterglow.request("dispatch-watch", afterglow.watch_file("dispatch-watch", wantPath))) then
+            ds.watched_path = wantPath
+        end
+    end
+end
+
+function M.maybeRunDispatch(
+    ds: DeckState,
+    config: { [string]: any },
+    jobs: { [string]: number },
+    tick: number,
+    jobRunning: (string) -> boolean,
+    addBackground: ({ any }, any) -> boolean,
+    out: { any },
+    force: boolean?,
+    manual: boolean?
+)
+    if not ds.auto_spawn and not manual then
+        return
+    end
+    local argv = extMod.argv(config.dispatch_command)
+    if not argv then
+        return
+    end
+    if jobRunning("dispatch") then
+        if force then
+            ds.last_dispatch_run = -999
+        end
+        return
+    end
+    if not force and (tick - ds.last_dispatch_run) < config.dispatch_refresh_seconds then
+        return
+    end
+    local nextSerial = ds.dispatch_serial + 1
+    local effect = afterglow.exec("dispatch-cmd:" .. tostring(nextSerial), argv, { timeout_ms = extMod.TimeoutMs, max_bytes = extMod.MaxBytes })
+    if addBackground(out, effect) then
+        ds.dispatch_serial = nextSerial
+        ds.dispatch_cmd_key = argvKey(config.dispatch_command)
+        ds.dispatch_manual = manual == true
+        jobs.dispatch = tick
+        ds.last_dispatch_run = tick
+    elseif force then
+        ds.last_dispatch_run = -999
+    end
+end
+
+function M.onWatchChanged(
+    ds: DeckState,
+    config: { [string]: any },
+    jobs: { [string]: number },
+    tick: number,
+    jobRunning: (string) -> boolean,
+    addBackground: ({ any }, any) -> boolean,
+    out: { any }
+): boolean
+    if tick - ds.last_watch_trigger < WatchDebounceSeconds then
+        return false
+    end
+    ds.last_watch_trigger = tick
+    M.maybeRunPanel(ds, config, jobs, tick, jobRunning, addBackground, out, true)
+    if ds.auto_spawn then
+        M.maybeRunDispatch(ds, config, jobs, tick, jobRunning, addBackground, out, true, false)
+    end
+    return true
+end
+
+-- Wraps argv with `env K=V ...` for detached mux_new (matching spawn.luau:416-436).
+local function wrapCommandEnv(argv: { string }, env: { [string]: string }): { string }?
+    if #argv == 0 or string.find(argv[1], "=", 1, true) then
+        return nil
+    end
+    local names: { string } = {}
+    for name in pairs(env) do
+        table.insert(names, name)
+    end
+    table.sort(names)
+    local cmd: { string } = { "env" }
+    for _, name in ipairs(names) do
+        table.insert(cmd, name .. "=" .. env[name])
+    end
+    for _, arg in ipairs(argv) do
+        table.insert(cmd, arg)
+    end
+    if #cmd > extMod.MaxArgs then
+        return nil
+    end
+    return cmd
+end
+
+-- Spawns a fresh worker tab (or detached mux session) for one leased task item
+-- returned by `dispatch_command` using non-blocking afterglow.request.
+local function spawnTaskWorker(
+    ds: DeckState,
+    config: { [string]: any },
+    muxSessions: { st.MuxSession },
+    add: ({ any }, any?) -> boolean,
+    addBackground: ({ any }, any) -> boolean,
+    out: { any },
+    terminal: any,
+    item: any
+): boolean
+    if type(item) ~= "table" then
+        return false
+    end
+    local taskId = validToken(item.task or item.task_id, 48)
+    if not taskId or ds.pending_workers[taskId] ~= nil then
+        return false
+    end
+    local dir = validDir(item.directory)
+    if not dir then
+        return false
+    end
+    local anchor = nil
+    if terminal and terminal.active_pane and terminal.active_pane ~= 0 then
+        anchor = afterglow.panes(terminal, "pane", terminal.active_pane)[1]
+    end
+    if not anchor and terminal and terminal.panes then
+        anchor = terminal.panes[1]
+    end
+    if not anchor then
+        return false
+    end
+
+    local harnesses = spawnMod.resolveHarnesses(config)
+    local chosen: spawnMod.Harness? = nil
+    local wantIds = {}
+    for _, raw in ipairs({ item.bot, item.account, item.agent, config.default_agent, "claude" }) do
+        if type(raw) == "string" and raw ~= "" then
+            table.insert(wantIds, raw)
+        end
+    end
+    for _, wantId in ipairs(wantIds) do
+        for _, h in ipairs(harnesses) do
+            if h.id == wantId and not h.problem then
+                chosen = h
+                break
+            end
+        end
+        if chosen then
+            break
+        end
+    end
+    if not chosen then
+        chosen = harnesses[1]
+    end
+    if not chosen or chosen.problem then
+        return false
+    end
+
+    local argv = table.clone(chosen.argv)
+    local reqText = (type(item.request) == "string" and item.request ~= "" and item.request)
+        or (type(item.prompt) == "string" and item.prompt ~= "" and item.prompt)
+        or (type(item.title) == "string" and item.title ~= "" and item.title)
+        or ""
+    local promptText = reqText ~= "" and ("Work on task " .. taskId .. ": " .. reqText) or ""
+    if promptText ~= "" and #argv > 0 and chosen.prompt_flag ~= nil then
+        if chosen.prompt_flag ~= "" then
+            table.insert(argv, chosen.prompt_flag)
+        end
+        table.insert(argv, promptText)
+    end
+
+    local env: { [string]: string } = {}
+    if type(chosen.env) == "table" then
+        for k, v in pairs(chosen.env) do
+            env[k] = v
+        end
+    end
+    if type(item.config_dir) == "string" and item.config_dir ~= "" and not string.find(item.config_dir, "%c") then
+        env.CLAUDE_CONFIG_DIR = item.config_dir
+    end
+    env.RUN_SLOT_HOLDER = "worker-" .. taskId
+    env.NOCTI_TASK_ID = taskId
+    env.NOCTI_ROLE = "worker"
+    if type(item.umbrella) == "string" and item.umbrella ~= "" and not string.find(item.umbrella, "%c") then
+        env.NOCTI_UMBRELLA = item.umbrella
+    end
+
+    local botName = type(item.bot) == "string" and item.bot ~= "" and item.bot or chosen.id
+    local label = botName .. " · " .. taskId
+    local metaEntry: PendingWorker = {
+        task_id = taskId,
+        title = reqText ~= "" and reqText or ("Task " .. taskId),
+        bot = botName,
+        account = (type(item.account) == "string" and item.account ~= "") and item.account or botName,
+        umbrella = type(item.umbrella) == "string" and item.umbrella or "",
+        label = label,
+        session = nil,
+    }
+
+    local dispatchBin = (type(config.dispatch_command) == "table" and type(config.dispatch_command[1]) == "string")
+            and config.dispatch_command[1]
+        or nil
+
+    if config.auto_spawn_open == "detached" then
+        local command = wrapCommandEnv(argv, env)
+        if not command then
+            if dispatchBin then
+                addBackground(out, afterglow.exec("worker-rec:" .. taskId, {
+                    dispatchBin,
+                    "tasks",
+                    "worker",
+                    taskId,
+                    "--state",
+                    "failed",
+                    "--reason",
+                    "preset cannot launch in a detached session",
+                }, { timeout_ms = 3000, max_bytes = 4096 }))
+            end
+            return false
+        end
+        local sessName = spawnMod.freeSessionName("worker-" .. taskId, muxSessions)
+        metaEntry.session = sessName
+        local effect = afterglow.mux_new({
+            name = sessName,
+            cwd = dir,
+            command = command,
+            agent = config.agent_sessions == true,
+            detach = true,
+        })
+        if add(out, afterglow.request("worker-spawn:" .. taskId, effect)) then
+            ds.pending_workers[taskId] = metaEntry
+            return true
+        end
+        return false
+    end
+
+    if add(out, afterglow.request("worker-spawn:" .. taskId, afterglow.new_tab(anchor, dir, #argv > 0 and argv or nil, { env = env }))) then
+        ds.pending_workers[taskId] = metaEntry
+        return true
+    end
+    return false
+end
+
+function M.handlePanelOutput(ds: DeckState, stdout: string?)
+    if type(stdout) ~= "string" then
+        return
+    end
+    local decoded = json.decode(stdout)
+    if type(decoded) == "table" then
+        ds.panel_data = decoded
+        if type(decoded.settings) == "table" and type(decoded.settings["auto-spawn"]) == "string" then
+            ds.auto_spawn = decoded.settings["auto-spawn"] ~= "off"
+        end
+    end
+end
+
+function M.handleDispatchOutput(
+    ds: DeckState,
+    config: { [string]: any },
+    muxSessions: { st.MuxSession },
+    add: ({ any }, any?) -> boolean,
+    addBackground: ({ any }, any) -> boolean,
+    out: { any },
+    terminal: any,
+    stdout: string?
+): boolean
+    if type(stdout) ~= "string" or stdout == "" then
+        return false
+    end
+    local parsed = json.decode(stdout)
+    if type(parsed) ~= "table" or type(parsed.spawn) ~= "table" then
+        return false
+    end
+    local spawned = 0
+    for _, item in ipairs(parsed.spawn) do
+        if spawned >= MaxLaunchPerDispatch then
+            break
+        end
+        if spawnTaskWorker(ds, config, muxSessions, add, addBackground, out, terminal, item) then
+            spawned += 1
+        end
+    end
+    return spawned > 0
+end
+
+function M.handleWorkerSpawnResult(
+    ds: DeckState,
+    config: { [string]: any },
+    panesMeta: { [number]: st.PaneMeta },
+    tick: number,
+    add: ({ any }, any?) -> boolean,
+    addBackground: ({ any }, any) -> boolean,
+    out: { any },
+    ev: any,
+    taskId: string
+): boolean
+    local entry = ds.pending_workers[taskId]
+    ds.pending_workers[taskId] = nil
+    local dispatchBin = (type(config.dispatch_command) == "table" and type(config.dispatch_command[1]) == "string")
+            and config.dispatch_command[1]
+        or nil
+    if entry and ev.ok then
+        if entry.session then
+            if dispatchBin then
+                addBackground(out, afterglow.exec("worker-rec:" .. taskId, {
+                    dispatchBin,
+                    "tasks",
+                    "worker",
+                    taskId,
+                    "--session",
+                    entry.session,
+                    "--state",
+                    "running",
+                }, { timeout_ms = 3000, max_bytes = 4096 }))
+            end
+            if ev.terminal.active_pane and ev.terminal.active_pane ~= 0 then
+                add(out, afterglow.notify("Agent Fleet", "Spawned " .. entry.label .. " in detached session " .. entry.session, ev.terminal.active_pane))
+            end
+        else
+            local newPaneId = ev.data and tonumber(ev.data.pane_id or ev.data.pane or ev.data.id) or nil
+            if newPaneId then
+                local meta = st.ensure(panesMeta, newPaneId, tick)
+                meta.agent = st.cleanText(entry.label, 64)
+                meta.vars.agent_x_task = entry.task_id
+                if entry.account ~= "" then
+                    meta.vars.agent_x_account = entry.account
+                end
+                if entry.umbrella ~= "" then
+                    meta.vars.agent_x_umbrella = entry.umbrella
+                end
+                st.setState(panesMeta, newPaneId, "working", st.cleanText(entry.title, 120), tick, false, "agent")
+                add(out, afterglow.set_title(newPaneId, entry.label))
+                if dispatchBin then
+                    addBackground(out, afterglow.exec("worker-rec:" .. taskId, {
+                        dispatchBin,
+                        "tasks",
+                        "worker",
+                        taskId,
+                        "--pane",
+                        tostring(newPaneId),
+                        "--state",
+                        "running",
+                    }, { timeout_ms = 3000, max_bytes = 4096 }))
+                end
+                add(out, afterglow.notify("Agent Fleet", "Spawned worker tab for " .. entry.label, newPaneId))
+            end
+        end
+        return true
+    elseif entry and not ev.ok and dispatchBin then
+        local code = ev.error and ev.error.code or ""
+        local nextState = code == "rate_limited" and "pending" or "failed"
+        local reason = (ev.error and ev.error.message) or "worker tab launch failed"
+        addBackground(out, afterglow.exec("worker-rec:" .. taskId, {
+            dispatchBin,
+            "tasks",
+            "worker",
+            taskId,
+            "--state",
+            nextState,
+            "--reason",
+            st.cleanText(reason, 120),
+        }, { timeout_ms = 3000, max_bytes = 4096 }))
+    end
+    return false
+end
+
+-- Trims panel_data to compact fields needed by Fleet Deck (drops large tabs/requests bloat).
+local function compactPanel(panel: any): any
+    if type(panel) ~= "table" then
+        return {}
+    end
+    local prWaits = {}
+    if type(panel.tabs) == "table" and type(panel.tabs.pr_waits) == "table" then
+        if panel.tabs.pr_waits.count ~= "?" and type(panel.tabs.pr_waits.rows) == "table" then
+            prWaits = panel.tabs.pr_waits.rows
+        end
+    elseif type(panel.waits) == "table" then
+        prWaits = panel.waits
+    end
+    return {
+        slots = panel.slots,
+        waiting = panel.waiting,
+        settings = panel.settings,
+        counts = panel.counts,
+        usage_stop = panel.usage_stop,
+        bots = panel.bots,
+        tasks = panel.tasks,
+        waits = prWaits,
+        bot_session_age = panel.bot_session_age,
+    }
+end
+
+-- Opens the 88%x84% interactive Fleet Deck Mission Control overlay and executes
+-- any returned host action.
+function M.run(ctx: any, out: { any }, pane: any, terminal: any, initialTab: string?): string?
+    local ds: DeckState = ctx.ds
+    local config = ctx.config
+    local scriptPath = ctx.script_path
+    if not scriptPath or scriptPath == "" then
+        local msg = "Fleet Deck asset is not configured"
+        ctx.add(out, afterglow.notify("Agent Fleet", msg, pane))
+        return msg
+    end
+
+    local openReqs = reqMod.open(ctx.requests)
+    local needsSnap = {}
+    for _, req in ipairs(openReqs) do
+        local p = afterglow.panes(terminal, "pane", req.pane_id)[1]
+        table.insert(needsSnap, {
+            kind = req.kind,
+            handle = req.handle,
+            pane_id = req.pane_id,
+            pane_label = p and st.paneLabel(p, ctx.panesMeta[req.pane_id], terminal) or ("pane #" .. tostring(req.pane_id)),
+            tool = req.tool or "",
+            title = reqMod.summary(req),
+            text = req.text or req.detail or "",
+            detail = req.text or req.detail or "",
+        })
+    end
+    local snapNeedRows, snapNeedGen = ctx.needState()
+    for ri, row in ipairs(snapNeedRows) do
+        local p = ctx.paneOfRow(row, terminal)
+        table.insert(needsSnap, {
+            kind = "external",
+            generation = snapNeedGen,
+            row_index = ri,
+            has_action = type(row.actions) == "table" and #row.actions > 0,
+            pane_id = p and p.id or nil,
+            pane_var = row.pane_var,
+            pane_label = p and st.paneLabel(p, ctx.panesMeta[p.id], terminal) or "",
+            title = row.title,
+            detail = table.concat(row.lines or {}, " · "),
+        })
+    end
+
+    local g = pane and pane.cwd and ctx.gitCache[pane.cwd] or nil
+    local pr = ctx.lookupPr(g)
+    local gitSnap = nil
+    if g and g.is_repo then
+        local files = {}
+        for _, f in ipairs(g.files or {}) do
+            table.insert(files, { status = f.status, path = f.path })
+        end
+        gitSnap = {
+            is_repo = true,
+            label = g.label,
+            stat = g.stat,
+            repo_name = g.repo_name,
+            files = files,
+        }
+    end
+    local prSnap = nil
+    if pr and pr.number and pr.number > 0 then
+        prSnap = { number = pr.number, state = pr.state, url = pr.url }
+    end
+    local muxSnap = {}
+    for _, s in ipairs(ctx.muxSessions) do
+        table.insert(muxSnap, {
+            name = s.name,
+            attached = s.attached,
+            panes = s.panes,
+            working = s.working,
+            blocked = s.blocked,
+            done = s.done,
+        })
+    end
+
+    local snapObj = {
+        panel = compactPanel(ds.panel_data),
+        needs = needsSnap,
+        git = gitSnap or {},
+        pr = prSnap or {},
+        mux_sessions = muxSnap,
+        auto_spawn = ds.auto_spawn,
+        auto_spawn_open = config.auto_spawn_open,
+    }
+    local snapJson = json.encode(snapObj)
+    if #snapJson > MaxSnapshotBytes then
+        -- Stay under OverlaySpec's 64 KiB env limit; fleet_deck.py fetches fresh panel via --panel-cmd.
+        snapObj.panel = {}
+        snapJson = json.encode(snapObj)
+    end
+
+    local argv = { "python3", "-I", scriptPath, "--tab", initialTab or "tasks" }
+    local panelArgv = extMod.argv(config.panel_command)
+    if panelArgv then
+        table.insert(argv, "--panel-cmd")
+        table.insert(argv, json.encode(panelArgv))
+    end
+
+    local overlay = afterglow.overlay(pane, argv, {
+        width = "88%",
+        height = "84%",
+        border = true,
+        capture = "file",
+        title = "Fleet Deck",
+        footer = "1-5 Tabs · / Filter · Enter Action · r Refresh · q Close",
+        env = { AFTERGLOW_DECK_SNAPSHOT = snapJson },
+    })
+    local data, err, fresh = ctx.awaitFresh(overlay, terminal)
+    local livePane = (pane and afterglow.panes(fresh, "pane", pane.id)[1])
+        or (fresh.active_pane and fresh.active_pane ~= 0 and afterglow.panes(fresh, "pane", fresh.active_pane)[1])
+        or pane
+    if err and err.code ~= "canceled" then
+        ctx.add(out, afterglow.notify("Agent Fleet", "Fleet Deck failed: " .. (err.message or err.code or "error"), livePane))
+        ctx.refresh(out, fresh)
+        return err.message or "Fleet Deck failed"
+    end
+
+    local rawOut = data and type(data.stdout) == "string" and data.stdout or ""
+    if rawOut == "" then
+        ctx.refresh(out, fresh)
+        return nil
+    end
+    local act = json.decode(rawOut)
+    if type(act) ~= "table" or type(act.action) ~= "string" then
+        ctx.refresh(out, fresh)
+        return nil
+    end
+
+    local providerBin = (type(config.panel_command) == "table" and type(config.panel_command[1]) == "string" and config.panel_command[1])
+        or (type(config.dispatch_command) == "table" and type(config.dispatch_command[1]) == "string" and config.dispatch_command[1])
+        or nil
+
+    if act.action == "focus_pane" and tonumber(act.pane_id) then
+        local target = afterglow.panes(fresh, "pane", tonumber(act.pane_id))[1]
+        if target then
+            ctx.add(out, afterglow.focus(target))
+        end
+    elseif act.action == "focus_var" and type(act.name) == "string" and type(act.value) == "string" then
+        local target = ctx.paneOfLink({ name = act.name, value = act.value }, fresh)
+        if target then
+            ctx.add(out, afterglow.focus(target))
+        end
+    elseif act.action == "open_diff" and livePane then
+        local fileArg = type(act.file) == "string" and act.file ~= "" and act.file or nil
+        ctx.runDiff(out, livePane, fresh, nil, fileArg)
+    elseif act.action == "open_pr" and livePane and livePane.cwd then
+        local gNow = ctx.gitCache[livePane.cwd]
+        local cwd = (gNow and gNow.wt_root ~= "" and gNow.wt_root) or livePane.cwd
+        ctx.runOpenOrCreatePr(out, livePane, cwd, ctx.lookupPr(gNow))
+    elseif act.action == "attach_mux" and type(act.session) == "string" and act.session ~= "" then
+        ctx.add(out, afterglow.mux_attach(act.session))
+    elseif act.action == "toggle_auto_spawn" then
+        ds.auto_spawn = not ds.auto_spawn
+        if providerBin then
+            ctx.addBackground(out, afterglow.exec("deck-act", {
+                providerBin,
+                "tasks",
+                "set",
+                "auto-spawn",
+                ds.auto_spawn and "on" or "off",
+            }, { timeout_ms = extMod.TimeoutMs, max_bytes = extMod.MaxBytes }))
+        end
+        ctx.add(out, afterglow.notify("Agent Fleet", "Auto-spawn is now " .. (ds.auto_spawn and "ON" or "OFF"), livePane))
+    elseif act.action == "dispatch" or act.action == "spawn_task" then
+        if not extMod.argv(config.dispatch_command) then
+            ctx.add(out, afterglow.notify("Agent Fleet", "dispatch_command is not configured", livePane))
+        else
+            ctx.triggerDispatch(out)
+        end
+    elseif act.action == "new_task" and providerBin and livePane then
+        local titleRes, _, afterPrompt = ctx.awaitFresh(afterglow.prompt(livePane, "New task title", ""), fresh)
+        fresh = afterPrompt
+        local title = titleRes and type(titleRes.text) == "string" and (string.match(titleRes.text, "^%s*(.-)%s*$") or "") or ""
+        if title ~= "" then
+            local cmd = { providerBin, "tasks", "add" }
+            if livePane.cwd and livePane.cwd ~= "" then
+                table.insert(cmd, "--dir")
+                table.insert(cmd, livePane.cwd)
+            end
+            table.insert(cmd, "--")
+            table.insert(cmd, title)
+            ctx.addBackground(out, afterglow.exec("deck-act", cmd, { timeout_ms = extMod.TimeoutMs, max_bytes = extMod.MaxBytes }))
+        end
+    elseif act.action == "give_task" and providerBin and livePane then
+        local tid = validToken(act.task_id, 48)
+        if tid then
+            local botRes, _, afterPrompt = ctx.awaitFresh(afterglow.prompt(livePane, "Assign " .. tid .. " to bot", ""), fresh)
+            fresh = afterPrompt
+            local botRaw = botRes and type(botRes.text) == "string" and (string.match(botRes.text, "^%s*(.-)%s*$") or "") or ""
+            local botName = validToken(botRaw, 48)
+            if botName then
+                ctx.addBackground(out, afterglow.exec("deck-act", { providerBin, "tasks", "give", tid, botName }, { timeout_ms = extMod.TimeoutMs, max_bytes = extMod.MaxBytes }))
+            elseif botRaw ~= "" then
+                ctx.add(out, afterglow.notify("Agent Fleet", "Invalid bot name: " .. st.cleanText(botRaw, 32), livePane))
+            end
+        end
+    elseif act.action == "cancel_task" and providerBin then
+        local tid = validToken(act.task_id, 48)
+        if tid then
+            ctx.addBackground(out, afterglow.exec("deck-act", { providerBin, "tasks", "cancel", tid }, { timeout_ms = extMod.TimeoutMs, max_bytes = extMod.MaxBytes }))
+        end
+    elseif (act.action == "allow_request" or act.action == "deny_request") and tonumber(act.handle) then
+        local allow = act.action == "allow_request"
+        reqMod.touch(ctx.requests, ctx.tick())
+        for _, req in ipairs(reqMod.open(ctx.requests)) do
+            if req.handle == tonumber(act.handle) and req.kind == "permission" then
+                reqMod.resolve(req, allow and "allow" or "deny", "answered in Fleet Deck")
+                local meta = ctx.panesMeta[req.pane_id]
+                if meta then
+                    triageMod.markAnswered(meta, allow and "working" or "idle", allow and "Approved" or "Denied", req.sub_id)
+                end
+                break
+            end
+        end
+    elseif act.action == "exec_need" then
+        -- Route external need actions strictly through live needGeneration and validated action argv.
+        local liveRows, liveGen = ctx.needState()
+        local rowIdx = tonumber(act.row) or 0
+        local actIdx = tonumber(act.action_index) or 1
+        if tonumber(act.generation) == liveGen then
+            local row = liveRows[rowIdx]
+            local actEntry = row and row.actions and row.actions[actIdx]
+            if actEntry then
+                local validated = ctx.resolveNeedAction(livePane, liveGen, rowIdx, actIdx, actEntry, fresh)
+                if validated then
+                    ctx.addBackground(out, afterglow.exec("deck-act", validated, { timeout_ms = extMod.TimeoutMs, max_bytes = extMod.MaxBytes }))
+                end
+            end
+        end
+    end
+
+    ctx.refresh(out, fresh)
+    return nil
+end
+
+return M

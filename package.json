@@ -1,0 +1,237 @@
+{
+  "id": "agent-fleet",
+  "name": "Agent Fleet",
+  "description": "Mission Control for coding agents across Git worktrees, bot fleets and mux sessions with a left rail, Fleet Deck overlay and diff review",
+  "version": "2.0.0",
+  "api_version": 1,
+  "permissions": {
+    "terminal.read": "Reads the screen of agent panes to find their state and their subagents",
+    "terminal.input": "Types the answers of triage into a pane with no request, inline diff review comments, PR feedback, and Ctrl+C to stop an agent",
+    "process": "Runs git, gh, ss and configured spawn preset check commands, opens the Fleet Deck and diff overlays, and starts agents in splits, tabs and detached sessions. Runs the configured needs, sections, panel and dispatch commands and their actions",
+    "files.read": "Watches the configured dispatch_watch file so open tasks spawn worker tabs without delay",
+    "open_url": "Opens pull requests and CI check pages in your browser, and copies changed file paths",
+    "mux": "Shows, attaches, detaches and ends the mux sessions of agents, and moves a tab to a session that no window shows",
+    "mux.agent": "Starts agent sessions when you turn on the agent_sessions option",
+    "remote": "Lets the agent hooks on remote hosts report the state of their agents and send their requests"
+  },
+  "state_version": 1,
+  "entry": "main",
+  "modules": {
+    "main": "init.luau",
+    "state": "state.luau",
+    "theme": "theme.luau",
+    "git": "git.luau",
+    "worktree": "worktree.luau",
+    "sidebar": "sidebar.luau",
+    "inspector": "inspector.luau",
+    "topbar": "topbar.luau",
+    "footer": "footer.luau",
+    "pane_header": "pane_header.luau",
+    "triage": "triage.luau",
+    "overview_mode": "overview_mode.luau",
+    "spawn": "spawn.luau",
+    "fleet_menu": "fleet_menu.luau",
+    "requests": "requests.luau",
+    "external": "external.luau",
+    "deck": "deck.luau",
+    "json": "json.luau"
+  },
+  "assets": {
+    "git_probe": "tools/git_probe.py",
+    "gh_probe": "tools/gh_probe.py",
+    "diff_review": "tools/diff_review.py",
+    "fleet_deck": "tools/fleet_deck.py"
+  },
+  "config": {
+    "sidebar": true,
+    "sidebar_width": 38,
+    "sidebar_mode": "worktree",
+    "inspector": false,
+    "inspector_width": 40,
+    "inspector_tab": "changes",
+    "topbar": true,
+    "footer": true,
+    "pane_headers": true,
+    "git": true,
+    "git_refresh_seconds": 15,
+    "diff_base": "",
+    "diff_side_by_side": false,
+    "pr_status": true,
+    "pr_refresh_seconds": 60,
+    "ports": true,
+    "port_poll_seconds": 10,
+    "subagent_scan": true,
+    "subagent_scan_seconds": 3,
+    "pulses": true,
+    "leader_label": "",
+    "overview_hints": true,
+    "approve_text": "1\n",
+    "deny_text": "\u001b",
+    "request_wait_seconds": 300,
+    "held_request_wait_seconds": 30,
+    "needs_command": [],
+    "needs_refresh_seconds": 30,
+    "sections": [],
+    "panel_command": [],
+    "panel_refresh_seconds": 15,
+    "dispatch_command": [],
+    "dispatch_refresh_seconds": 15,
+    "dispatch_watch": "",
+    "auto_spawn": true,
+    "auto_spawn_open": "tab",
+    "footer_hints": [],
+    "footer_note": "",
+    "signal_channel": 6,
+    "agent_sessions": false,
+    "default_agent": "",
+    "agents": [],
+    "worktree_dir": ".worktrees",
+    "worktree_setup_cmd": "",
+    "review_submit_mode": "ask"
+  },
+  "shaders": {
+    "path": "shaders",
+    "suggests": {
+      "pane": "rim",
+      "overview": "overview"
+    }
+  },
+  "commands": {
+    "deck": {
+      "summary": "Open the Fleet Deck full-view overlay (tasks, bots and quotas, needs you, changes and PR, slots and ops)",
+      "usage": "[tasks|bots|needs|changes|ops]",
+      "palette": "Open Fleet Deck"
+    },
+    "tasks": {
+      "summary": "Open the Fleet Deck directly on the Tasks tab",
+      "palette": "Open Fleet Deck (Tasks)"
+    },
+    "dispatch": {
+      "summary": "Check the configured dispatch command and spawn fresh worker tabs when slots and quota allow",
+      "palette": "Dispatch open tasks now"
+    },
+    "menu": {
+      "summary": "Open the fleet menu, a key mode that runs each fleet action with one key",
+      "palette": "Open the fleet menu"
+    },
+    "toggle-sidebar": {
+      "summary": "Show or hide the fleet sidebar of the window",
+      "palette": "Toggle the fleet sidebar"
+    },
+    "toggle-sidebar-mode": {
+      "summary": "Switch the fleet sidebar between worktree grouping and window view",
+      "palette": "Switch sidebar view (worktree/window)"
+    },
+    "toggle-inspector": {
+      "summary": "Show or hide the right fleet inspector (changes, PR checks and worktrees)",
+      "palette": "Toggle the fleet inspector"
+    },
+    "toggle-topbar": {
+      "summary": "Show or hide the fleet top bar of the window",
+      "palette": "Toggle the fleet top bar"
+    },
+    "toggle-headers": {
+      "summary": "Show or hide the agent headers of the panes of the window",
+      "palette": "Toggle the agent pane headers"
+    },
+    "toggle-footer": {
+      "summary": "Show or hide the fleet footer of the window",
+      "palette": "Toggle the fleet footer"
+    },
+    "overview": {
+      "summary": "Open or close the pane overview with the fleet's keys",
+      "palette": "Open the fleet overview"
+    },
+    "next-attention": {
+      "summary": "Focus the pane that needs attention first",
+      "palette": "Go to the next agent that needs attention"
+    },
+    "triage": {
+      "summary": "Start triage, a key mode that goes through the agents that need attention",
+      "palette": "Start agent triage"
+    },
+    "diff": {
+      "summary": "Open the interactive Git diff and review overlay for the pane",
+      "usage": "[--working|--staged|--branch] [FILE]",
+      "palette": "Show the Git diff & review"
+    },
+    "spawn": {
+      "summary": "Start an agent in a split, tab or detached mux session, in a new or existing Git worktree",
+      "palette": "Spawn an agent…"
+    },
+    "spawn-fanout": {
+      "summary": "Spawn 2 or 3 agents in parallel Git worktrees with an optional shared prompt",
+      "palette": "Fan out agents across worktrees…"
+    },
+    "worktrees": {
+      "summary": "Create, switch, inspect or remove Git worktrees of the pane's repository",
+      "palette": "Manage Git worktrees…"
+    },
+    "git-actions": {
+      "summary": "Stage, unstage, commit, push, open a pull request or send PR feedback to the agent",
+      "palette": "Git & PR actions…"
+    },
+    "pr-feedback": {
+      "summary": "Fetch failing CI logs or unresolved PR comments and send them to the agent pane",
+      "palette": "Send PR or CI feedback to agent…"
+    },
+    "refresh": {
+      "summary": "Refresh Git, worktree, pull request, panel and section state now, or only the section with an ID",
+      "usage": "[ID]",
+      "palette": "Refresh fleet Git and PR state"
+    },
+    "report": {
+      "summary": "Set the agent state of the pane: working, blocked, done, error or idle",
+      "usage": "STATE [MESSAGE]",
+      "remote": true
+    },
+    "request": {
+      "summary": "Show a permission request or a question of the agent in the pane, and wait for the answer",
+      "usage": "(the request as JSON on standard input)",
+      "stdin": true,
+      "remote": true
+    },
+    "subagent": {
+      "summary": "Track the subagents of the agent in the pane",
+      "usage": "<start|update|stop|finish-all|clear|clear-finished> [ARGS...]",
+      "remote": true
+    },
+    "attach": {
+      "summary": "Show a detached mux session in a window",
+      "usage": "SESSION"
+    },
+    "allow": {
+      "summary": "Allow the oldest open permission request of an agent, once",
+      "palette": "Allow the oldest agent request"
+    },
+    "deny": {
+      "summary": "Deny the oldest open permission request of an agent",
+      "palette": "Deny the oldest agent request"
+    },
+    "focus-need": {
+      "summary": "Focus the pane of the first entry of the Needs you tab",
+      "palette": "Go to what needs you"
+    },
+    "hide-tab": {
+      "summary": "Move the tab of the pane to a mux session that no window shows, and print the name of that session",
+      "palette": "Hide the tab in the background"
+    },
+    "spawn-worker": {
+      "summary": "Start a named worker in a split of the pane, or in a detached mux session",
+      "usage": "NAME [--detach] [--cwd DIR] [--] [COMMAND...]"
+    },
+    "render-preview": {
+      "summary": "Show an image, or a screenshot of a web page, in a popup over the pane",
+      "usage": "PATH_OR_URL"
+    },
+    "notify-done": {
+      "summary": "Mark the pane's agent as done, with a pulse and a desktop notification",
+      "usage": "[MESSAGE]",
+      "remote": true
+    },
+    "use-shaders": {
+      "summary": "Open Use Package Shaders to turn on the rim shader of the fleet",
+      "palette": "Use the fleet rim shader"
+    }
+  }
+}
