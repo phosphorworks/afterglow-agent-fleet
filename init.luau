@@ -72,6 +72,10 @@ Opts.Defaults = {
     dispatch_watch = "",
     auto_spawn = true,
     auto_spawn_open = "tab",
+    dashboard = true,
+    dashboard_size = "popup",
+    dashboard_view = "grid",
+    dashboard_refresh_seconds = 2,
     footer_hints = {},
     footer_note = "",
     signal_channel = 6,
@@ -94,6 +98,7 @@ Opts.Ranges = {
     needs_refresh_seconds = { 5, 300 },
     panel_refresh_seconds = { 5, 300 },
     dispatch_refresh_seconds = { 5, 300 },
+    dashboard_refresh_seconds = { 0, 60 },
     signal_channel = { 0, 7 },
 }
 Opts.MaxTextOption = {
@@ -112,6 +117,8 @@ Opts.EnumOptions = {
     inspector_tab = { changes = true, pr = true, worktrees = true, needs = true },
     review_submit_mode = { ask = true, submit = true, paste = true },
     auto_spawn_open = { tab = true, detached = true },
+    dashboard_size = { popup = true, pane = true },
+    dashboard_view = { grid = true, table = true },
 }
 Opts.NoControlText = {
     leader_label = true,
@@ -1430,9 +1437,10 @@ local function runDiff(
     return nil
 end
 
--- Opens the 88%x84% interactive Fleet Deck Mission Control overlay.
-local function openDeck(out: { any }, pane: any, terminal: any, initialTab: string?): string?
-    return deckMod.run({
+-- What the Fleet Deck takes from this module: the state of the fleet, and the
+-- functions that its actions run.
+local function deckContext(): { [string]: any }
+    return {
         ds = ds,
         config = config,
         script_path = packageAssets.fleet_deck,
@@ -1493,7 +1501,27 @@ local function openDeck(out: { any }, pane: any, terminal: any, initialTab: stri
             maybeRunSources(o, true)
             redraw(o, fresh, true)
         end,
-    }, out, pane, terminal, initialTab)
+        -- The roles and the states of the theme of the window of @p pane, or nil.
+        theme = function(pane: any, terminal: any): any?
+            for _, window in ipairs(terminal.windows or {}) do
+                if window.id == pane.window and type(window.theme) == "table" then
+                    local colors = theme.derive(window.theme)
+                    return { roles = colors.roles, states = colors.states }
+                end
+            end
+            return nil
+        end,
+    }
+end
+
+-- The tab that the Fleet Deck opens on: the dashboard, unless the dashboard option is off.
+local function deckHome(): string
+    return config.dashboard and "fleet" or "tasks"
+end
+
+-- Opens the interactive Fleet Deck Mission Control overlay on @p initialTab.
+local function openDeck(out: { any }, pane: any, terminal: any, initialTab: string?): string?
+    return deckMod.run(deckContext(), out, pane, terminal, initialTab or deckHome())
 end
 
 local function createWorktreeAndSpawn(out: { any }, anchor: any, sampleCwd: string)
@@ -3328,7 +3356,7 @@ local function menuKey(ev: any): { any }
         local pane = afterglow.panes(fresh, "pane", target.id)[1]
         if pane then
             if action == "deck" then
-                openDeck(out, pane, fresh, "tasks")
+                openDeck(out, pane, fresh, nil)
             elseif action == "spawn" then
                 runSpawn(out, pane)
             elseif action == "spawn-fanout" then
@@ -3901,20 +3929,30 @@ function script.run_command(command, ev)
         reqMod.untouch(requests)
     end
 
-    if command == "deck" or command == "tasks" then
+    if command == "deck" or command == "tasks" or command == "dashboard" then
         if not target then
             return fail(ev, Lim.NoPane)
         end
-        local tabArg = command == "tasks" and "tasks" or (ev.args and ev.args[1])
-        local validTabs: { [string]: boolean } = { tasks = true, bots = true, needs = true, changes = true, ops = true }
+        local tabArg = if command == "tasks" then "tasks" elseif command == "dashboard" then "fleet" else (ev.args and ev.args[1])
+        local validTabs: { [string]: boolean } = { fleet = true, tasks = true, bots = true, needs = true, changes = true, ops = true }
         if tabArg ~= nil and not validTabs[tabArg] then
-            return fail(ev, "usage: deck [tasks|bots|needs|changes|ops]", 2)
+            return fail(ev, "usage: deck [fleet|tasks|bots|needs|changes|ops]", 2)
         end
-        local err = openDeck(out, target, ev.terminal, tabArg or "tasks")
+        local err = openDeck(out, target, ev.terminal, tabArg)
         if err then
             appendAll(out, fail(ev, err))
         end
         return out
+    elseif command == "snapshot" then
+        -- The Fleet Deck reads its live data with this command. It changes nothing.
+        if not target then
+            return fail(ev, Lim.NoPane)
+        end
+        local snapshot = deckMod.snapshotJson(deckContext(), target, ev.terminal)
+        if not snapshot then
+            return fail(ev, "snapshot: the pane does not show the Fleet Deck", 2)
+        end
+        return { afterglow.output(ev, snapshot .. "\n") }
     elseif command == "dispatch" then
         if not extMod.argv(config.dispatch_command) then
             return fail(ev, "dispatch_command is not configured", 2)

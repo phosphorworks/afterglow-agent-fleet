@@ -2,8 +2,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Interactive Mission Control Fleet Deck TUI overlay for Agent Fleet.
 
-Runs inside an Afterglow popup overlay (width="88%", height="84%", capture="file"
-via $AFTERGLOW_RESULT). Displays five full-width, zero-truncation views:
+Runs inside an Afterglow overlay (a popup or the whole pane, capture="file"
+via $AFTERGLOW_RESULT). Displays the fleet dashboard and five full-width views:
+  0. Fleet         - One card or table row for each agent, attention first, with a detail drawer
   1. Tasks         - Open queue, active & review table, selected task details
   2. Bots & Quotas - Bot cards, 5h/7d quota meters (omitting unknown), all active tasks
   3. Needs You     - Pending permission requests (full wrapped calls), questions, provider alerts
@@ -21,6 +22,7 @@ import signal
 import subprocess
 import sys
 import termios
+import time
 import tty
 import unicodedata
 
@@ -47,18 +49,108 @@ BG_SURFACE = "\x1b[48;2;27;33;49m"
 BG_CURSOR = "\x1b[48;2;34;45;70m"
 BG_ACCENT = "\x1b[48;2;56;189;248m"
 BG_GREEN_SOFT = "\x1b[48;2;18;46;37m"
+BG_AMBER = "\x1b[48;2;251;191;36m"
+BG_RED = "\x1b[48;2;251;113;133m"
+BG_PURPLE_SOFT = "\x1b[48;2;42;32;64m"
+BG_ACCENT_SOFT = "\x1b[48;2;17;48;63m"
+# The text on the solid badges of the states that need the user.
+FG_ON_AMBER = "\x1b[38;2;26;20;5m"
+FG_ON_RED = "\x1b[38;2;34;7;13m"
+
+_HEX = re.compile(r"#([0-9a-fA-F]{6})")
+
+
+def _ansi_color(value, layer):
+    """The SGR sequence of a "#rrggbb" color for the foreground (38) or the background (48), or None."""
+    m = _HEX.fullmatch(str(value or ""))
+    if not m:
+        return None
+    raw = m.group(1)
+    return "\x1b[%d;2;%d;%d;%dm" % (layer, int(raw[0:2], 16), int(raw[2:4], 16), int(raw[4:6], 16))
+
+
+def apply_theme(theme):
+    """Takes the colors from the roles and the states of the window theme (Window.theme).
+
+    A role that the theme does not give keeps its default color.
+    """
+    theme = theme if isinstance(theme, dict) else {}
+    roles = theme.get("roles") if isinstance(theme.get("roles"), dict) else {}
+    states = theme.get("states") if isinstance(theme.get("states"), dict) else {}
+
+    def state(name, field):
+        entry = states.get(name)
+        return entry.get(field) if isinstance(entry, dict) else None
+
+    wanted = {
+        "FG_TEXT": (roles.get("text"), 38),
+        "FG_STRONG": (roles.get("text_strong"), 38),
+        "FG_MUTED": (roles.get("text_muted"), 38),
+        "FG_SUBTLE": (roles.get("text_subtle"), 38),
+        "FG_ACCENT": (roles.get("accent"), 38),
+        "FG_DARK": (roles.get("accent_ink"), 38),
+        "FG_BORDER": (roles.get("border"), 38),
+        "FG_PURPLE": (roles.get("violet"), 38),
+        "FG_GREEN": (state("done", "text"), 38),
+        "FG_RED": (state("error", "text"), 38),
+        "FG_AMBER": (state("blocked", "text"), 38),
+        "BG_MAIN": (roles.get("sidebar_bg"), 48),
+        "BG_BAR": (roles.get("bar_bg"), 48),
+        "BG_SURFACE": (roles.get("surface"), 48),
+        "BG_CURSOR": (roles.get("focused_bg"), 48),
+        "BG_ACCENT": (roles.get("accent"), 48),
+        "BG_ACCENT_SOFT": (roles.get("accent_bg"), 48),
+        "BG_PURPLE_SOFT": (roles.get("mux_bg"), 48),
+        "BG_GREEN_SOFT": (state("done", "bg"), 48),
+        "BG_AMBER": (state("blocked", "solid_bg"), 48),
+        "BG_RED": (state("error", "solid_bg"), 48),
+        "FG_ON_AMBER": (state("blocked", "solid_fg"), 38),
+        "FG_ON_RED": (state("error", "solid_fg"), 38),
+    }
+    for name, (value, layer) in wanted.items():
+        code = _ansi_color(value, layer)
+        if code:
+            globals()[name] = code
+
 
 _CONTROLS = re.compile(
     "[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069\u2028\u2029]+"
 )
 
 TABS = [
+    ("fleet", "0", "Fleet"),
     ("tasks", "1", "Tasks"),
     ("bots", "2", "Bots & Quotas"),
     ("needs", "3", "Needs You"),
     ("changes", "4", "Changes & PR"),
     ("ops", "5", "Slots & Ops"),
 ]
+
+# The Fleet tab. The states and their order are those of state.luau (ICON and PRIORITY).
+STATE_ICON = {"blocked": "▲", "error": "✕", "working": "●", "done": "✓", "idle": "○", "queued": "◌"}
+STATE_PRIORITY = {"blocked": 4, "error": 3, "working": 2, "done": 1, "idle": 0}
+FLEET_VIEWS = ["grid", "table"]
+FLEET_CHIPS = [
+    ("all", "", "All"),
+    ("needs", "▲ ", "Needs you"),
+    ("working", "● ", "Working"),
+    ("done", "✓ ", "Done"),
+    ("idle", "○ ", "Idle"),
+]
+# The narrowest card of the grid, and the widths from which the grid shows whole cards and the drawer.
+FLEET_CARD_COLS = 40
+FLEET_WIDE_COLS = 76
+FLEET_DRAWER_COLS = 150
+FLEET_DRAWER_WIDTH = 52
+
+
+def chip_of(state):
+    """The chip that counts @p state: blocked and error both need the user."""
+    return "needs" if state in ("blocked", "error") else state
+
+
+def state_fg(state):
+    return {"blocked": FG_AMBER, "error": FG_RED, "working": FG_ACCENT, "done": FG_GREEN}.get(state, FG_MUTED)
 
 
 def safe_dict(val):
@@ -258,9 +350,17 @@ def task_status(t):
 
 
 class DeckState:
-    def __init__(self, snapshot, panel_cmd=None, initial_tab="tasks"):
+    def __init__(self, snapshot, panel_cmd=None, initial_tab="tasks", snapshot_cmd=None, view="grid", resume=None):
         self.snapshot = safe_dict(snapshot)
         self.panel_cmd = panel_cmd if isinstance(panel_cmd, list) and panel_cmd else None
+        self.snapshot_cmd = snapshot_cmd if isinstance(snapshot_cmd, list) and snapshot_cmd else None
+        # The Fleet tab: its view, its state chip, the item that the cursor is on, the columns
+        # of the grid and the click targets of the last frame.
+        self.view = view if view in FLEET_VIEWS else "grid"
+        self.chip = "all"
+        self.fleet_key = None
+        self.fleet_cols = 1
+        self.hits = []
         self.panel = safe_dict(self.snapshot.get("panel"))
         if not self.panel and self.panel_cmd:
             self.refresh_panel()
@@ -272,6 +372,209 @@ class DeckState:
         self.filtering = False
         self.status_msg = ""
         self.result_action = None
+        self.restore(resume)
+
+    def restore(self, resume):
+        """Takes the tab, the view, the chip, the filter and the cursor of the frame before a reopen."""
+        resume = safe_dict(resume)
+        if resume.get("tab") in [t[0] for t in TABS]:
+            self.tab = resume["tab"]
+        if resume.get("view") in FLEET_VIEWS:
+            self.view = resume["view"]
+        if resume.get("chip") in [c[0] for c in FLEET_CHIPS]:
+            self.chip = resume["chip"]
+        if isinstance(resume.get("filter"), str):
+            self.filter_text = sanitize(resume["filter"])[:64]
+        key = resume.get("key")
+        if isinstance(key, list) and len(key) == 2:
+            self.fleet_key = (str(key[0]), str(key[1]))
+            self._follow_fleet_key()
+
+    def resume(self):
+        return {
+            "tab": self.tab,
+            "view": self.view,
+            "chip": self.chip,
+            "filter": self.filter_text,
+            "key": list(self.fleet_key) if self.fleet_key else None,
+        }
+
+    def refresh_snapshot(self):
+        """Reads the live snapshot from snapshot_cmd. Returns whether the snapshot changed."""
+        if not self.snapshot_cmd:
+            return False
+        fresh = run_panel_cmd(self.snapshot_cmd, timeout=3.0)
+        if fresh is None or fresh == self.snapshot:
+            return False
+        self.snapshot = fresh
+        panel = safe_dict(fresh.get("panel"))
+        if panel:
+            self.panel = panel
+        self._follow_fleet_key()
+        return True
+
+    # ---- Fleet tab ---------------------------------------------------------
+
+    def fleet_all(self):
+        """Every item of the Fleet tab: agent panes, detached sessions and open tasks, attention first."""
+        items = []
+        for a in safe_list(self.snapshot.get("agents")):
+            if not isinstance(a, dict):
+                continue
+            state = a.get("state") if a.get("state") in STATE_PRIORITY else "idle"
+            # An agent with a request waits for the user, also before its pane reports blocked.
+            if safe_dict(a.get("request")).get("kind") and state != "error":
+                state = "blocked"
+            items.append({"kind": "agent", "id": str(safe_int(a.get("pane_id"), 0)), "state": state, "raw": a})
+        for sess in safe_list(self.snapshot.get("mux_sessions")):
+            if not isinstance(sess, dict) or sess.get("attached") or not sess.get("name"):
+                continue
+            state = "idle"
+            for name in ("blocked", "error", "working", "done"):
+                if safe_int(sess.get(name), 0) > 0:
+                    state = name
+                    break
+            items.append({"kind": "session", "id": sanitize(sess.get("name")), "state": state, "raw": sess})
+        # A stable sort: the snapshot gives the agents of one state in the order of their panes.
+        items.sort(key=lambda it: -STATE_PRIORITY[it["state"]])
+        for t in safe_list(self.panel.get("tasks")):
+            if isinstance(t, dict) and t.get("id") and task_status(t) == "open":
+                items.append({"kind": "task", "id": sanitize(t.get("id")), "state": "queued", "raw": t})
+        return items
+
+    def fleet_counts(self):
+        counts = {c[0]: 0 for c in FLEET_CHIPS}
+        for it in self.fleet_all():
+            if it["kind"] == "task":
+                continue
+            counts["all"] += 1
+            counts[chip_of(it["state"])] += 1
+        return counts
+
+    def fleet_items(self):
+        out = []
+        for it in self.fleet_all():
+            raw = it["raw"]
+            if self.chip != "all" and (it["kind"] == "task" or chip_of(it["state"]) != self.chip):
+                continue
+            git = safe_dict(raw.get("git"))
+            if filter_match(
+                self.filter_text,
+                it["id"],
+                raw.get("name"),
+                raw.get("step"),
+                raw.get("text"),
+                raw.get("host"),
+                git.get("branch"),
+                git.get("repo"),
+                task_title(raw) if it["kind"] == "task" else "",
+                raw.get("umbrella"),
+            ):
+                out.append(it)
+        return out
+
+    def _follow_fleet_key(self):
+        """Puts the cursor of the Fleet tab on the item of fleet_key again, after the items changed."""
+        if not self.fleet_key:
+            return
+        for idx, it in enumerate(self.fleet_items()):
+            if (it["kind"], it["id"]) == self.fleet_key:
+                self.cursor["fleet"] = idx
+                return
+
+    def _note_fleet_key(self):
+        if self.tab != "fleet":
+            return
+        items = self.fleet_items()
+        idx = self.cursor["fleet"]
+        self.fleet_key = (items[idx]["kind"], items[idx]["id"]) if 0 <= idx < len(items) else None
+
+    def _fleet_action(self, action, reopen=False):
+        """Ends the frame with @p action. With reopen, the fleet shows the dashboard again after it."""
+        self._note_fleet_key()
+        if reopen:
+            action = dict(action, reopen=True, resume=self.resume())
+        self.result_action = action
+        return True
+
+    def _fleet_key_press(self, key):
+        """A key of the Fleet tab. Returns None for a key that the tab does not take."""
+        items = self.fleet_items()
+        sel = self.clamp_cursor()
+        raw = sel["raw"] if sel else {}
+        step = self.fleet_cols if self.view == "grid" else 1
+        if key in ("j", "DOWN"):
+            if self.cursor["fleet"] + step < len(items):
+                self.move_cursor(step)
+            return False
+        if key in ("k", "UP"):
+            if self.cursor["fleet"] - step >= 0:
+                self.move_cursor(-step)
+            return False
+        if key in ("l", "RIGHT"):
+            self.move_cursor(1)
+            return False
+        if key in ("h", "LEFT"):
+            self.move_cursor(-1)
+            return False
+        if key == "t":
+            self.view = FLEET_VIEWS[(FLEET_VIEWS.index(self.view) + 1) % len(FLEET_VIEWS)]
+            return False
+        if key == "c":
+            ids = [c[0] for c in FLEET_CHIPS]
+            self.chip = ids[(ids.index(self.chip) + 1) % len(ids)]
+            self.cursor["fleet"] = 0
+            return False
+        if key == "n":
+            # The next item that needs the user, after the cursor, then from the start.
+            order = list(range(self.cursor["fleet"] + 1, len(items))) + list(range(0, self.cursor["fleet"] + 1))
+            for idx in order:
+                if chip_of(items[idx]["state"]) == "needs":
+                    self.cursor["fleet"] = idx
+                    break
+            return False
+        if key in ("a", "d"):
+            req = safe_dict(raw.get("request"))
+            if sel and sel["kind"] == "agent" and req.get("kind") == "permission" and req.get("handle") is not None:
+                name = "allow_request" if key == "a" else "deny_request"
+                return self._fleet_action({"action": name, "handle": safe_int(req["handle"])}, reopen=True)
+            self.status_msg = " The selected agent has no permission request."
+            return False
+        if key in ("v", "o") and sel and sel["kind"] == "agent":
+            name = "open_diff" if key == "v" else "open_pr"
+            return self._fleet_action({"action": name, "pane_id": safe_int(raw.get("pane_id"), 0), "file": ""})
+        if key == "s" and sel and sel["kind"] == "task":
+            return self._fleet_action({"action": "spawn_task", "task_id": sel["id"]}, reopen=True)
+        if key == "g":
+            self.cursor["fleet"] = 0
+            return False
+        return None
+
+    def handle_mouse(self, button, col, row):
+        """A press of the pointer at @p col and @p row, from 0. Returns whether the frame ends."""
+        if button in (64, 65):
+            if self.tab == "fleet":
+                return bool(self._fleet_key_press("k" if button == 64 else "j"))
+            self.move_cursor(-1 if button == 64 else 1)
+            return False
+        if button != 0:
+            return False
+        for hit_row, first, last, target in self.hits:
+            if hit_row != row or not first <= col < last:
+                continue
+            kind, value = target
+            if kind == "tab":
+                self.tab = value
+                self.clamp_cursor()
+            elif kind == "chip":
+                self.chip = value
+                self.cursor["fleet"] = 0
+            elif kind == "item":
+                if self.cursor["fleet"] == value:
+                    return self.trigger_primary()
+                self.cursor["fleet"] = value
+            return False
+        return False
 
     def refresh_panel(self):
         if self.panel_cmd:
@@ -483,6 +786,8 @@ class DeckState:
         return items
 
     def active_items(self):
+        if self.tab == "fleet":
+            return self.fleet_items()
         if self.tab == "tasks":
             return self.tasks_list()
         if self.tab == "bots":
@@ -518,6 +823,7 @@ class DeckState:
         changes_n = len(safe_list(git.get("files")))
         ops_n = len(self._pr_waits())
         return {
+            "fleet": self.fleet_counts()["all"],
             "tasks": tasks_n,
             "bots": bots_n,
             "needs": needs_n,
@@ -528,6 +834,15 @@ class DeckState:
     def trigger_primary(self):
         sel = self.clamp_cursor()
         if not sel:
+            return False
+        if self.tab == "fleet":
+            raw = sel["raw"]
+            if sel["kind"] == "agent" and safe_int(raw.get("pane_id"), 0) > 0:
+                return self._fleet_action({"action": "focus_pane", "pane_id": safe_int(raw.get("pane_id"))})
+            if sel["kind"] == "session":
+                return self._fleet_action({"action": "attach_mux", "session": sel["id"]})
+            if sel["kind"] == "task":
+                return self._fleet_action({"action": "spawn_task", "task_id": sel["id"]}, reopen=True)
             return False
         if self.tab == "tasks":
             pane_id = safe_int(sel.get("worker_pane"), 0)
@@ -589,15 +904,24 @@ class DeckState:
                 self.clamp_cursor()
             return False
 
+        self.status_msg = ""
+        if key.startswith("MOUSE:"):
+            _, button, col, row = key.split(":")
+            return self.handle_mouse(int(button), int(col), int(row))
         if key in ("q", "\x1b"):
             return True
         if key == "/":
             self.filtering = True
             return False
-        if key in ("1", "2", "3", "4", "5"):
-            self.tab = TABS[int(key) - 1][0]
+        if key in [t[1] for t in TABS]:
+            self.tab = next(t[0] for t in TABS if t[1] == key)
             self.clamp_cursor()
             return False
+        if self.tab == "fleet":
+            handled = self._fleet_key_press(key)
+            if handled is not None:
+                self._note_fleet_key()
+                return handled
         if key == "\t":
             idx = [t[0] for t in TABS].index(self.tab)
             self.tab = TABS[(idx + 1) % len(TABS)][0]
@@ -632,6 +956,8 @@ class DeckState:
             return self.trigger_primary()
         if key == "r":
             self.refresh_panel()
+            if self.refresh_snapshot():
+                self.status_msg = "Refreshed fleet status"
             return False
         if self.tab == "tasks":
             sel = self.clamp_cursor()
@@ -700,6 +1026,7 @@ def render_lines(state, cols, rows, ansi=True):
 
     counts = state.tab_counts()
     lines = []
+    state.hits = []
 
     # Row 1: Tab bar
     settings = safe_dict(state.panel.get("settings"))
@@ -720,6 +1047,7 @@ def render_lines(state, cols, rows, ansi=True):
         w = display_width(pill_txt) + 1
         if used + w > cols - badge_w:
             break
+        state.hits.append((0, used, used + w - 1, ("tab", tid)))
         if tid == state.tab:
             tab_parts.append(sty(BG_ACCENT + FG_DARK + C_BOLD, pill_txt))
         else:
@@ -743,7 +1071,9 @@ def render_lines(state, cols, rows, ansi=True):
         lines.append(bg_line(sty(FG_BORDER, "─" * cols), BG_MAIN))
 
     body_budget = max(4, rows - 4)
-    if state.tab == "tasks":
+    if state.tab == "fleet":
+        body = _render_fleet(state, cols, body_budget, sty)
+    elif state.tab == "tasks":
         body = _render_tasks(state, cols, body_budget, sty)
     elif state.tab == "bots":
         body = _render_bots(state, cols, body_budget, sty)
@@ -763,6 +1093,7 @@ def render_lines(state, cols, rows, ansi=True):
 
     # Footer help bar
     hints_by_tab = {
+        "fleet": " hjkl Move · Enter Go to pane · a Allow · d Deny · n Next ▲ · t Grid/Table · c State · v Diff · o PR · / Filter · q Close",
         "tasks": " j/k Move · Enter Focus · s Spawn · n New · g Give · x Cancel · / Filter · r Refresh · q Close",
         "bots": " j/k Move · Enter Focus Bot Pane · / Filter · r Refresh · 1-5 Tabs · q Close",
         "needs": " j/k Move · a Allow · d Deny · Enter Focus Pane · / Filter · q Close",
@@ -1009,6 +1340,509 @@ def _render_ops(state, cols, budget, sty):
     return rows_out
 
 
+# ---- Fleet tab: cards, table and drawer -------------------------------------
+#
+# A line is a list of (SGR code, text) parts. _row() cuts the left parts, keeps the right
+# parts at the right edge and fills the line to its width on one ground.
+
+
+def _parts_width(parts):
+    return sum(display_width(text) for _, text in parts)
+
+
+def _cut_parts(parts, width):
+    out = []
+    used = 0
+    for code, text in parts:
+        room = width - used
+        if room <= 0:
+            break
+        text = sanitize(text)
+        if display_width(text) > room:
+            text = truncate(text, room)
+        if text:
+            out.append((code, text))
+            used += display_width(text)
+    return out, used
+
+
+def _row(sty, bg, left, right, width):
+    right, right_w = _cut_parts(right, width)
+    left, left_w = _cut_parts(left, max(0, width - right_w - (1 if right_w else 0)))
+    pad = max(0, width - left_w - right_w)
+    return (
+        "".join(sty(bg + code, text) for code, text in left)
+        + sty(bg, " " * pad)
+        + "".join(sty(bg + code, text) for code, text in right)
+    )
+
+
+def _cell(parts, width):
+    """@p parts cut and filled to @p width, with one space after them."""
+    cut, used = _cut_parts(parts, max(0, width - 1))
+    return cut + [("", " " * (width - used))]
+
+
+def _bar(pct, cells, color):
+    fill = max(0, min(cells, int(round(max(0, min(100, pct)) * cells / 100.0))))
+    return [(color, "━" * fill), (FG_BORDER, "━" * (cells - fill))]
+
+
+def _progress_parts(raw, cells):
+    text = sanitize(raw.get("progress") or "").strip()
+    m = re.fullmatch(r"(\d{1,6})\s*/\s*(\d{1,6})", text)
+    if m and int(m.group(2)) > 0:
+        pct = min(100, 100 * int(m.group(1)) // int(m.group(2)))
+        return _bar(pct, cells, FG_GREEN) + [(FG_MUTED, f" {m.group(1)}/{m.group(2)}")]
+    return [(FG_MUTED, text)] if text else []
+
+
+def _context_parts(raw, cells, label=True):
+    pct = safe_int(raw.get("context"), -1)
+    if pct < 0:
+        return []
+    pct = min(100, pct)
+    color = FG_RED if pct >= 90 else (FG_AMBER if pct >= 70 else FG_ACCENT)
+    head = [(FG_SUBTLE, "ctx ")] if label else []
+    return head + _bar(pct, cells, color) + [(color if pct >= 70 else FG_MUTED, f" {pct}%")]
+
+
+def _diff_parts(git):
+    ins = safe_int(git.get("ins"), 0)
+    dels = safe_int(git.get("dels"), 0)
+    if ins <= 0 and dels <= 0:
+        return []
+    return [(FG_GREEN, f"+{ins}"), (FG_RED, f" -{dels}")]
+
+
+def _pr_parts(raw):
+    pr = safe_dict(raw.get("pr_info"))
+    number = safe_int(pr.get("number"), 0)
+    if number <= 0:
+        text = sanitize(raw.get("pr") or "").strip()
+        return [(FG_GREEN, text)] if text else []
+    parts = [(FG_ACCENT, f"#{number}")]
+    review = sanitize(pr.get("review") or "").upper()
+    if sanitize(pr.get("state") or "").upper() == "MERGED":
+        parts.append((FG_GREEN, " merged"))
+    elif pr.get("draft"):
+        parts.append((FG_MUTED, " draft"))
+    elif review == "APPROVED":
+        parts.append((FG_GREEN, " approved"))
+    elif review == "CHANGES_REQUESTED":
+        parts.append((FG_RED, " changes"))
+    elif review == "REVIEW_REQUIRED":
+        parts.append((FG_PURPLE, " review"))
+    for key, icon, color in (("pass", "✓", FG_GREEN), ("fail", "✕", FG_RED), ("pending", "◌", FG_AMBER)):
+        count = safe_int(pr.get(key), 0)
+        if count > 0:
+            parts.append((color, f" {icon}{count}"))
+    return parts
+
+
+def _active_subagents(raw):
+    return [
+        sub
+        for sub in safe_list(raw.get("subagents"))
+        if isinstance(sub, dict) and sub.get("state") in ("working", "blocked")
+    ]
+
+
+def _badge(item):
+    raw = item["raw"]
+    if item["state"] == "blocked":
+        ask = safe_dict(raw.get("request")).get("kind") == "question"
+        return (BG_AMBER + FG_ON_AMBER + C_BOLD, " ask " if ask else " input ")
+    if item["state"] == "error":
+        return (BG_RED + FG_ON_RED + C_BOLD, " err ")
+    subs = _active_subagents(raw)
+    if subs:
+        return (BG_PURPLE_SOFT + FG_PURPLE + C_BOLD, f" ↳{len(subs)} ")
+    if raw.get("unread"):
+        return (BG_GREEN_SOFT + FG_GREEN + C_BOLD, " new ")
+    return None
+
+
+def _request_rows(raw, width, max_lines):
+    """The request of an agent that waits for the user: the call or the question, then the keys."""
+    req = safe_dict(raw.get("request"))
+    rows = []
+    if req.get("kind") == "permission":
+        tool = sanitize(req.get("tool") or "").strip()
+        head = f"{tool} " if tool else ""
+        text_lines = wrap_text(head + sanitize(req.get("text") or ""), max(8, width), max_lines) or [head]
+        for idx, line in enumerate(text_lines):
+            if idx == 0 and head and line.startswith(head):
+                rows.append(([(FG_AMBER + C_BOLD, head), (FG_STRONG, line[len(head) :])], []))
+            else:
+                rows.append(([(FG_STRONG, line)], []))
+        wait = sanitize(req.get("left") or "")
+        rows.append(
+            (
+                [(BG_GREEN_SOFT + FG_GREEN + C_BOLD, " a Allow "), ("", " "), (BG_MAIN + FG_RED, " d Deny ")],
+                [(FG_SUBTLE, f"passes in {wait} ")] if wait else [],
+            )
+        )
+    elif req.get("kind") == "question":
+        for q in safe_list(req.get("questions"))[:2]:
+            if not isinstance(q, dict):
+                continue
+            for idx, line in enumerate(wrap_text(sanitize(q.get("question") or ""), max(8, width - 2), max_lines)):
+                rows.append(([(FG_AMBER + C_BOLD, "? " if idx == 0 else "  "), (FG_STRONG, line)], []))
+            for num, label in enumerate(safe_list(q.get("options"))[:4], start=1):
+                rows.append(([(FG_ACCENT + C_BOLD, f"  {num} "), (FG_TEXT, sanitize(label))], []))
+        rows.append(([(FG_SUBTLE, "Enter: answer in the pane")], []))
+    return rows
+
+
+def _card(item, width, compact):
+    """The lines of one card: (left parts, right parts) pairs, without the rail."""
+    raw = item["raw"]
+    kind = item["kind"]
+    color = state_fg(item["state"])
+    icon = (color + C_BOLD, STATE_ICON.get(item["state"], "○") + " ")
+    if kind == "task":
+        rows = [
+            ([icon, (FG_STRONG + C_BOLD, item["id"]), (FG_MUTED, " " + sanitize(raw.get("umbrella") or ""))], [(FG_SUBTLE, "queued ")]),
+            ([("", "  "), (FG_TEXT, task_title(raw))], []),
+            (
+                [("", "  "), (FG_SUBTLE, sanitize(raw.get("spawn_state") or "waits for a worker"))],
+                [(BG_MAIN + FG_ACCENT + C_BOLD, " s Spawn "), ("", " ")],
+            ),
+        ]
+        return rows
+    if kind == "session":
+        rows = [
+            ([icon, (FG_STRONG + C_BOLD, item["id"]), (FG_PURPLE, "  detached")], []),
+            (
+                [
+                    ("", "  "),
+                    (
+                        FG_MUTED,
+                        f"{safe_int(raw.get('panes'))} panes · {safe_int(raw.get('working'))} working · "
+                        f"{safe_int(raw.get('blocked'))} blocked",
+                    ),
+                ],
+                [],
+            ),
+        ]
+        note = sanitize(raw.get("attention_text") or "").strip()
+        if note:
+            rows.append(([("", "  "), (FG_TEXT, note)], []))
+        return rows
+
+    git = safe_dict(raw.get("git"))
+    name = sanitize(raw.get("name") or f"pane {item['id']}")
+    head = [icon, (FG_STRONG + C_BOLD, name)]
+    host = sanitize(raw.get("host") or "").strip()
+    if host:
+        head.append((FG_PURPLE, f" @{host}"))
+    elif git.get("repo") and not compact:
+        head.append((FG_SUBTLE, " " + sanitize(git.get("repo"))))
+    right = []
+    age = sanitize(raw.get("age") or "").strip()
+    if age:
+        right.append((FG_SUBTLE, age + " "))
+    badge = _badge(item)
+    if badge:
+        right.append(badge)
+    rows = [(head, right)]
+
+    step = sanitize(raw.get("step") or "").strip()
+    text = sanitize(raw.get("text") or "").strip()
+    rows.append(([("", "  "), (FG_TEXT, step or text or "No report yet")], []))
+    if not compact:
+        rows.append(([("", "  "), (FG_MUTED, text if step else "")], []))
+    rows.append(([("", "  ")] + _progress_parts(raw, 8), _context_parts(raw, 8) + [("", " ")]))
+    if not compact:
+        branch = sanitize(git.get("branch") or "").strip()
+        left = [("", "  ")]
+        if branch:
+            left += [(FG_SUBTLE, "⎇ "), (FG_MUTED, branch + " ")] + _diff_parts(git)
+        port = sanitize(raw.get("port") or "").strip()
+        meta = _pr_parts(raw) + ([(FG_ACCENT, f" :{port}")] if port else [])
+        rows.append((left, meta + [("", " ")] if meta else []))
+        for sub in _active_subagents(raw)[:3]:
+            rows.append(
+                (
+                    [
+                        (FG_SUBTLE, "  ↳ "),
+                        (FG_PURPLE, sanitize(sub.get("name") or "subagent") + " "),
+                        (FG_MUTED, sanitize(sub.get("text") or "")),
+                    ],
+                    [],
+                )
+            )
+    for left, rightp in _request_rows(raw, width - 5, 2):
+        rows.append(([("", "  ")] + left, rightp))
+    return rows
+
+
+def _fleet_blocks(state, items, width, sty):
+    """The cards of the grid as lines, with the lines and the columns of each card."""
+    compact = width < FLEET_WIDE_COLS
+    per_row = 1 if compact else max(1, width // FLEET_CARD_COLS)
+    card_w = (width - (per_row - 1)) // per_row
+    state.fleet_cols = per_row
+    cur = state.cursor["fleet"]
+    lines = []
+    spans = []
+    for first in range(0, len(items), per_row):
+        group = items[first : first + per_row]
+        cards = [_card(it, card_w - 1, compact) for it in group]
+        height = max(len(rows) for rows in cards)
+        top = len(lines)
+        for y in range(height):
+            parts = []
+            for offset, (it, rows) in enumerate(zip(group, cards)):
+                bg = BG_CURSOR if first + offset == cur else BG_SURFACE
+                rail_color = FG_SUBTLE if it["kind"] == "task" else state_fg(it["state"])
+                left, right = rows[y] if y < len(rows) else ([], [])
+                parts.append(sty(bg + rail_color, "▌") + _row(sty, bg, left, right, card_w - 1))
+            used = len(group) * card_w + (len(group) - 1)
+            lines.append(sty(BG_MAIN, " ").join(parts) + sty(BG_MAIN, " " * (width - used)))
+        for offset in range(len(group)):
+            x = offset * (card_w + 1)
+            spans.append((top, top + height, x, x + card_w))
+        lines.append(sty(BG_MAIN, " " * width))
+    return lines, spans
+
+
+def _table_layout(width):
+    wide = width >= 100
+    full = width >= 130
+    return {
+        "name": 16 if width < FLEET_WIDE_COLS else 20,
+        "progress": 15 if wide else 0,
+        "context": 12 if wide else 0,
+        "branch": 34 if full else 0,
+        "pr": 20 if full else 0,
+        "right": 13,
+    }
+
+
+def _table_blocks(state, items, width, sty):
+    """The table view: one line for each item, under a header."""
+    lay = _table_layout(width)
+    step_w = max(6, width - 2 - lay["name"] - lay["progress"] - lay["context"] - lay["branch"] - lay["pr"] - lay["right"])
+    state.fleet_cols = 1
+    cur = state.cursor["fleet"]
+
+    def line(bg, icon, name, step, progress, context, branch, pr, right):
+        left = [icon] + _cell(name, lay["name"]) + _cell(step, step_w)
+        for parts, key in ((progress, "progress"), (context, "context"), (branch, "branch"), (pr, "pr")):
+            if lay[key]:
+                left += _cell(parts, lay[key])
+        return _row(sty, bg, left, right, width)
+
+    head = FG_MUTED + C_BOLD
+    lines = [
+        line(
+            BG_SURFACE,
+            (head, "  "),
+            [(head, "AGENT")],
+            [(head, "STEP")],
+            [(head, "PROGRESS")],
+            [(head, "CONTEXT")],
+            [(head, "BRANCH · DIFF")],
+            [(head, "PR · CI")],
+            [(head, "AGE ")],
+        )
+    ]
+    spans = []
+    for idx, it in enumerate(items):
+        raw = it["raw"]
+        bg = BG_CURSOR if idx == cur else BG_MAIN
+        icon = (state_fg(it["state"]) + C_BOLD, STATE_ICON.get(it["state"], "○") + " ")
+        if it["kind"] == "task":
+            cells = ([(FG_STRONG + C_BOLD, it["id"])], [(FG_TEXT, task_title(raw))], [], [], [(FG_MUTED, sanitize(raw.get("umbrella") or ""))], [])
+            right = [(FG_SUBTLE, "queued ")]
+        elif it["kind"] == "session":
+            note = f"{safe_int(raw.get('panes'))} panes · {safe_int(raw.get('working'))} working · {safe_int(raw.get('blocked'))} blocked"
+            cells = ([(FG_STRONG + C_BOLD, it["id"])], [(FG_MUTED, note)], [], [], [(FG_PURPLE, "detached")], [])
+            right = []
+        else:
+            git = safe_dict(raw.get("git"))
+            name = [(FG_STRONG + C_BOLD, sanitize(raw.get("name") or f"pane {it['id']}"))]
+            host = sanitize(raw.get("host") or "").strip()
+            if host:
+                name.append((FG_PURPLE, f" @{host}"))
+            step = sanitize(raw.get("step") or "").strip() or sanitize(raw.get("text") or "").strip()
+            branch = sanitize(git.get("branch") or "").strip()
+            cells = (
+                name,
+                [(FG_TEXT, step)],
+                _progress_parts(raw, 6),
+                _context_parts(raw, 6, label=False),
+                ([(FG_MUTED, truncate(branch, 20) + " ")] + _diff_parts(git)) if branch else [],
+                _pr_parts(raw),
+            )
+            badge = _badge(it)
+            age = sanitize(raw.get("age") or "").strip()
+            right = ([badge, ("", " ")] if badge else []) + [(FG_SUBTLE, age + " ")]
+        spans.append((len(lines), len(lines) + 1, 0, width))
+        lines.append(line(bg, icon, *cells, right))
+    return lines, spans
+
+
+def _drawer(item, width, height, sty):
+    """The detail of the selected item, at the right of the grid or the table."""
+    rows = []
+
+    def section(title, right=None):
+        if rows:
+            rows.append(([], []))
+        rows.append(([(FG_MUTED + C_BOLD, title)], right or []))
+        rows.append(([(FG_BORDER, "─" * width)], []))
+
+    raw = item["raw"]
+    color = state_fg(item["state"])
+    icon = (color + C_BOLD, STATE_ICON.get(item["state"], "○") + " ")
+    if item["kind"] == "task":
+        rows.append(([icon, (FG_STRONG + C_BOLD, item["id"])], [(FG_SUBTLE, "queued task")]))
+        for line in wrap_text(task_title(raw), width, 4):
+            rows.append(([(FG_TEXT, line)], []))
+        rows.append(([(FG_MUTED, "Dir: " + sanitize(raw.get("directory") or "(no directory)"))], []))
+        section("KEYS")
+        rows.append(([(FG_TEXT, "s or Enter  Spawn a worker")], []))
+    elif item["kind"] == "session":
+        rows.append(([icon, (FG_STRONG + C_BOLD, item["id"])], [(FG_PURPLE, "detached session")]))
+        rows.append(([(FG_MUTED, f"{safe_int(raw.get('panes'))} panes · {safe_int(raw.get('working'))} working · {safe_int(raw.get('blocked'))} blocked")], []))
+        section("KEYS")
+        rows.append(([(FG_TEXT, "Enter  Attach the session")], []))
+    else:
+        git = safe_dict(raw.get("git"))
+        badge = _badge(item)
+        head = [icon, (FG_STRONG + C_BOLD, sanitize(raw.get("name") or f"pane {item['id']}")), ("", " ")]
+        rows.append((head + ([badge] if badge else []), [(FG_SUBTLE, f"pane #{item['id']}")]))
+        where = [sanitize(x) for x in (git.get("repo"), raw.get("host") and "@" + str(raw.get("host"))) if x]
+        if where:
+            rows.append(([(FG_MUTED, " · ".join(where))], []))
+        req_rows = _request_rows(raw, width, 6)
+        if req_rows:
+            section("NEEDS YOU", [(FG_SUBTLE, "waits " + sanitize(raw.get("age") or ""))])
+            rows.extend(req_rows)
+        section("STEP")
+        step = sanitize(raw.get("step") or "").strip()
+        text = sanitize(raw.get("text") or "").strip()
+        for line in wrap_text(step or "No step reported", width, 2):
+            rows.append(([(FG_STRONG + C_BOLD if step else FG_MUTED, line)], []))
+        for line in wrap_text(text, width, 3):
+            rows.append(([(FG_MUTED, line)], []))
+        progress = _progress_parts(raw, 16)
+        context = _context_parts(raw, 8)
+        if progress or context:
+            rows.append((progress, context))
+        subs = [s for s in safe_list(raw.get("subagents")) if isinstance(s, dict)]
+        if subs:
+            section("SUBAGENTS", [(FG_MUTED, str(len(subs)))])
+            for sub in subs[:6]:
+                sub_state = sub.get("state") if sub.get("state") in STATE_PRIORITY else "idle"
+                rows.append(
+                    (
+                        [
+                            (state_fg(sub_state), STATE_ICON[sub_state] + " "),
+                            (FG_PURPLE, sanitize(sub.get("name") or "subagent") + " "),
+                            (FG_MUTED, sanitize(sub.get("text") or "")),
+                        ],
+                        [],
+                    )
+                )
+        if git.get("branch"):
+            section("CHANGES", [(FG_MUTED, "⎇ " + truncate(sanitize(git.get("branch")), 26) + " ")] + _diff_parts(git))
+            files = [f for f in safe_list(git.get("files")) if isinstance(f, dict)]
+            for f in files[:8]:
+                rows.append(
+                    (
+                        [(FG_AMBER, sanitize(f.get("status") or "M")[:1] + " "), (FG_TEXT, sanitize(f.get("path") or ""))],
+                        _diff_parts(f),
+                    )
+                )
+            more = safe_int(git.get("file_count"), len(files)) - min(8, len(files))
+            if more > 0:
+                rows.append(([(FG_SUBTLE, f"+ {more} more files")], []))
+            if not files:
+                rows.append(([(FG_SUBTLE, "No changed file")], []))
+        pr = safe_dict(raw.get("pr_info"))
+        if safe_int(pr.get("number"), 0) > 0:
+            section("PULL REQUEST", _pr_parts(raw))
+            marks = {"pass": ("✓", FG_GREEN), "fail": ("✕", FG_RED), "pending": ("◌", FG_AMBER), "skip": ("-", FG_SUBTLE)}
+            for check in [c for c in safe_list(pr.get("checks")) if isinstance(c, dict)][:8]:
+                mark, mark_color = marks.get(check.get("bucket"), ("·", FG_SUBTLE))
+                rows.append(([(mark_color, mark + " "), (FG_TEXT, sanitize(check.get("name") or ""))], []))
+        section("KEYS")
+        rows.append(([(FG_TEXT, "Enter Go to pane · v Diff · o Open PR")], []))
+    out = [_row(sty, BG_BAR, [("", " ")] + left, right + [("", " ")], width + 2) for left, right in rows[:height]]
+    while len(out) < height:
+        out.append(sty(BG_BAR, " " * (width + 2)))
+    return out
+
+
+def _render_fleet(state, cols, budget, sty):
+    counts = state.fleet_counts()
+    items = state.fleet_items()
+    state.clamp_cursor()
+    cur = state.cursor["fleet"]
+
+    # The chips: the counts of the states, and the filter of the state.
+    chip_parts = [("", " ")]
+    used = 1
+    for chip_id, icon, label in FLEET_CHIPS:
+        text = f" {icon}{label} {counts[chip_id]} "
+        if used + display_width(text) + 1 > cols:
+            break
+        active = chip_id == state.chip
+        code = (BG_ACCENT + FG_DARK + C_BOLD) if active else (BG_SURFACE + FG_MUTED)
+        state.hits.append((2, used, used + display_width(text), ("chip", chip_id)))
+        chip_parts += [(code, text), ("", " ")]
+        used += display_width(text) + 1
+    hint = [(FG_SUBTLE, f"{state.view} · t "), (FG_SUBTLE, "/ " + (state.filter_text or "filter") + " ")]
+    out = [_row(sty, BG_MAIN, chip_parts, hint if cols >= 100 else [], cols), sty(BG_MAIN, " " * cols)]
+    height = max(1, budget - len(out))
+
+    if not items:
+        message = (
+            "  No agent matches the filter."
+            if counts["all"] or state.filter_text
+            else "  No agent reports yet. Run hooks/install-hooks.sh, then start an agent in a pane."
+        )
+        out.append(sty(BG_MAIN + FG_MUTED + C_ITALIC, pad_right(message, cols)))
+        return out
+
+    drawer_w = FLEET_DRAWER_WIDTH if cols >= FLEET_DRAWER_COLS else 0
+    grid_w = cols - (drawer_w + 3 if drawer_w else 0)
+    if state.view == "table":
+        lines, spans = _table_blocks(state, items, grid_w, sty)
+        fixed = 1
+    else:
+        lines, spans = _fleet_blocks(state, items, grid_w, sty)
+        fixed = 0
+
+    # Scroll so that the selected item shows whole. The header of the table stays.
+    top, bottom = spans[cur][0], spans[cur][1]
+    room = max(1, height - fixed)
+    scroll = max(0, min(state.scroll["fleet"], max(0, len(lines) - fixed - room)))
+    if top - fixed < scroll:
+        scroll = top - fixed
+    if bottom - fixed > scroll + room:
+        scroll = bottom - fixed - room
+    state.scroll["fleet"] = scroll
+    shown = lines[:fixed] + lines[fixed + scroll : fixed + scroll + room]
+    for idx, (y0, y1, x0, x1) in enumerate(spans):
+        for y in range(y0, y1):
+            row = y - scroll if y >= fixed else y
+            if fixed <= row < fixed + room:
+                state.hits.append((2 + len(out) + row, x0, x1, ("item", idx)))
+    while len(shown) < height:
+        shown.append(sty(BG_MAIN, " " * grid_w))
+
+    if drawer_w:
+        drawer = _drawer(items[cur], drawer_w, height, sty)
+        shown = [left + sty(BG_BAR + FG_BORDER, "│") + right for left, right in zip(shown, drawer)]
+    out.extend(shown)
+    return out
+
+
 def read_key(fd):
     r, _, _ = select.select([fd], [], [], 0.2)
     if not r:
@@ -1025,8 +1859,23 @@ def read_key(fd):
             return "UP"
         if seq.startswith(b"[B"):
             return "DOWN"
+        if seq.startswith(b"[C"):
+            return "RIGHT"
+        if seq.startswith(b"[D"):
+            return "LEFT"
         if seq.startswith(b"[Z"):
             return "SHIFT_TAB"
+        if seq.startswith(b"[<"):
+            # An SGR pointer report. It can come in two reads.
+            while not re.search(rb"[Mm]", seq) and len(seq) < 32:
+                more, _, _ = select.select([fd], [], [], 0.02)
+                if not more:
+                    break
+                seq += os.read(fd, 16)
+            m = re.match(rb"\[<(\d+);(\d+);(\d+)M", seq)
+            if m:
+                return "MOUSE:%d:%d:%d" % (int(m.group(1)), int(m.group(2)) - 1, int(m.group(3)) - 1)
+            return None
         return "\x1b"
     # Read full multi-byte UTF-8 sequence when leading byte has high bit set.
     lead = b[0]
@@ -1052,7 +1901,7 @@ def write_result(action):
             json.dump(action, fh)
 
 
-def run_tui(state):
+def run_tui(state, refresh_seconds=0.0):
     fd = sys.stdin.fileno()
     old = termios.tcgetattr(fd)
     resized = [True]
@@ -1064,8 +1913,9 @@ def run_tui(state):
     dirty = True
     try:
         tty.setraw(fd)
-        sys.stdout.write("\x1b[?1049h\x1b[?25l")
+        sys.stdout.write("\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h")
         sys.stdout.flush()
+        last_refresh = time.monotonic()
         while True:
             if dirty or resized[0]:
                 ts = os.get_terminal_size(fd)
@@ -1076,12 +1926,16 @@ def run_tui(state):
                 resized[0] = False
             key = read_key(fd)
             if key is None:
+                # No key for 0.2 seconds: the time to read the live snapshot.
+                if refresh_seconds > 0 and not state.filtering and time.monotonic() - last_refresh >= refresh_seconds:
+                    dirty = state.refresh_snapshot()
+                    last_refresh = time.monotonic()
                 continue
             if state.handle_key(key):
                 break
             dirty = True
     finally:
-        sys.stdout.write("\x1b[?25h\x1b[?1049l")
+        sys.stdout.write("\x1b[?1006l\x1b[?1000l\x1b[?25h\x1b[?1049l")
         sys.stdout.flush()
         termios.tcsetattr(fd, termios.TCSADRAIN, old)
 
@@ -1091,8 +1945,11 @@ def run_tui(state):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Agent Fleet Mission Control Deck")
-    parser.add_argument("--tab", default="tasks", help="Initial tab (tasks|bots|needs|changes|ops)")
+    parser.add_argument("--tab", default="tasks", help="Initial tab (fleet|tasks|bots|needs|changes|ops)")
+    parser.add_argument("--view", default="grid", help="View of the Fleet tab (grid|table)")
     parser.add_argument("--panel-cmd", default="", help="JSON argv list for panel refresh")
+    parser.add_argument("--snapshot-cmd", default="", help="JSON argv list that prints the live snapshot")
+    parser.add_argument("--refresh", type=float, default=0.0, help="Seconds between reads of the live snapshot")
     parser.add_argument("--dump-tab", default="", help="Render one plain frame and exit (for tests)")
     parser.add_argument("--cols", type=int, default=120)
     parser.add_argument("--rows", type=int, default=32)
@@ -1100,14 +1957,22 @@ def main(argv=None):
 
     snapshot = parse_json_safe(os.environ.get("AFTERGLOW_DECK_SNAPSHOT", ""), fallback={})
     panel_cmd = parse_json_safe(args.panel_cmd, fallback=None)
-    state = DeckState(snapshot, panel_cmd=panel_cmd, initial_tab=args.dump_tab or args.tab)
+    apply_theme(safe_dict(snapshot).get("theme"))
+    state = DeckState(
+        snapshot,
+        panel_cmd=panel_cmd,
+        initial_tab=args.dump_tab or args.tab,
+        snapshot_cmd=parse_json_safe(args.snapshot_cmd, fallback=None),
+        view=args.view,
+        resume=parse_json_safe(os.environ.get("AFTERGLOW_DECK_RESUME", ""), fallback=None),
+    )
 
     if args.dump_tab:
         for line in render_lines(state, args.cols, args.rows, ansi=False):
             print(line)
         return 0
 
-    run_tui(state)
+    run_tui(state, refresh_seconds=max(0.0, safe_float(args.refresh) or 0.0))
     return 0
 
 

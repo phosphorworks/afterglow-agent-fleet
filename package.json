@@ -1,7 +1,7 @@
 {
   "id": "agent-fleet",
   "name": "Agent Fleet",
-  "description": "Mission Control for coding agents across Git worktrees, bot fleets and mux sessions with a left rail, Fleet Deck overlay and diff review",
+  "description": "Mission Control for coding agents across Git worktrees, bot fleets and mux sessions with a fleet dashboard, a left rail, Fleet Deck overlay and diff review",
   "version": "2.0.0",
   "api_version": 1,
   "permissions": {
@@ -79,6 +79,10 @@
     "dispatch_watch": "",
     "auto_spawn": true,
     "auto_spawn_open": "tab",
+    "dashboard": true,
+    "dashboard_size": "popup",
+    "dashboard_view": "grid",
+    "dashboard_refresh_seconds": 2,
     "footer_hints": [],
     "footer_note": "",
     "signal_channel": 6,
@@ -98,9 +102,16 @@
   },
   "commands": {
     "deck": {
-      "summary": "Open the Fleet Deck full-view overlay (tasks, bots and quotas, needs you, changes and PR, slots and ops)",
-      "usage": "[tasks|bots|needs|changes|ops]",
+      "summary": "Open the Fleet Deck overlay (fleet dashboard, tasks, bots and quotas, needs you, changes and PR, slots and ops)",
+      "usage": "[fleet|tasks|bots|needs|changes|ops]",
       "palette": "Open Fleet Deck"
+    },
+    "dashboard": {
+      "summary": "Open the Fleet Deck on the fleet dashboard: one card or table row for each agent, with the agents that need you first",
+      "palette": "Open the fleet dashboard"
+    },
+    "snapshot": {
+      "summary": "Print the live data of the Fleet Deck as JSON, for the pane that shows the Fleet Deck"
     },
     "tasks": {
       "summary": "Open the Fleet Deck directly on the Tasks tab",
