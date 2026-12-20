@@ -5,13 +5,21 @@
 
 import importlib.util
 import json
+import fcntl
 import os
+import pty
+import re
+import select
+import signal
 from pathlib import Path
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
+import termios
+import time
 import unittest
 
 sys.dont_write_bytecode = True
@@ -563,6 +571,20 @@ class FleetDashboardTest(unittest.TestCase):
         self.assertFalse(state.refresh_snapshot())
         self.assertEqual(state.fleet_counts()["all"], 4)
 
+    def test_live_snapshot_keeps_the_card_that_the_pointer_chose(self):
+        fresh = fleet_snapshot()
+        fresh["agents"][0]["text"] = "A new report"
+        cmd = [sys.executable, "-I", "-c", "import sys; sys.stdout.write(sys.argv[1])", json.dumps(fresh)]
+        state = fleet_deck.DeckState(fleet_snapshot(), initial_tab="fleet", snapshot_cmd=cmd)
+        fleet_deck.render_lines(state, 100, 40, ansi=False)
+        row, first, _, target = next(hit for hit in state.hits if hit[3] == ("item", 2))
+        self.assertFalse(state.handle_key(f"MOUSE:0:{first + 2}:{row}"))
+        chosen = state.clamp_cursor()["id"]
+        self.assertEqual(state.cursor["fleet"], 2)
+        self.assertTrue(state.refresh_snapshot())
+        self.assertEqual(state.clamp_cursor()["id"], chosen)
+        self.assertEqual(state.cursor["fleet"], 2)
+
     def test_theme_roles_replace_the_default_colors(self):
         names = ("FG_ACCENT", "BG_MAIN", "FG_AMBER", "FG_TEXT")
         saved = {name: getattr(fleet_deck, name) for name in names}
@@ -612,20 +634,188 @@ class FleetDashboardTest(unittest.TestCase):
                     state.handle_key("j")
                 self.assertIsNone(state.result_action)
 
-    def test_dump_fleet_tab_cli_runs_cleanly(self):
+    def test_dump_fleet_tab_cli_fits_56_100_and_200_columns(self):
         env = isolated_env({"AFTERGLOW_DECK_SNAPSHOT": json.dumps(fleet_snapshot())})
-        for view, cols in (("grid", "56"), ("table", "200")):
-            proc = subprocess.run(
-                [sys.executable, "-I", str(TOOLS_DIR / "fleet_deck.py"), "--dump-tab", "fleet", "--view", view, "--cols", cols, "--rows", "30"],
-                capture_output=True,
-                text=True,
-                env=env,
-                timeout=30,
-                check=False,
+        for view in ("grid", "table"):
+            for cols in (56, 100, 200):
+                proc = subprocess.run(
+                    [
+                        sys.executable, "-I", str(TOOLS_DIR / "fleet_deck.py"),
+                        "--dump-tab", "fleet", "--view", view, "--cols", str(cols), "--rows", "30",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    timeout=30,
+                    check=False,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                lines = proc.stdout.splitlines()
+                self.assertEqual(len(lines), 30, (view, cols))
+                for line in lines:
+                    self.assertLessEqual(fleet_deck.display_width(line), cols, (view, cols, line))
+                self.assertIn("auth-refactor", proc.stdout)
+                self.assertIn("Needs you 2", proc.stdout)
+                self.assertIn("q Close", lines[-1], (view, cols))
+
+    def test_view_commands_send_the_token_of_the_view(self):
+        # The snapshot command prints what it reads, as the theme of the snapshot.
+        echo = "import json, sys; print(json.dumps({'agents': [], 'theme': json.load(sys.stdin)}))"
+        state = fleet_deck.DeckState({}, initial_tab="fleet", snapshot_cmd=[sys.executable, "-I", "-c", echo], token="tok-1")
+        self.assertTrue(state.refresh_snapshot())
+        self.assertEqual(state.snapshot["theme"], {"token": "tok-1"})
+        self.assertEqual(state.snapshot_misses, 0)
+        state.snapshot_cmd = [sys.executable, "-I", "-c", "raise SystemExit(2)"]
+        self.assertFalse(state.refresh_snapshot())
+        self.assertFalse(state.refresh_snapshot())
+        self.assertEqual(state.snapshot_misses, 2)
+
+    def test_a_tab_view_acts_with_its_command_and_stays_open(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sent = Path(tmp) / "sent.json"
+            save = "import sys; open(sys.argv[1], 'w').write(sys.stdin.read())"
+            state = fleet_deck.DeckState(
+                fleet_snapshot(), initial_tab="fleet", act_cmd=[sys.executable, "-I", "-c", save, str(sent)], token="tok-2"
             )
-            self.assertEqual(proc.returncode, 0, proc.stderr)
-            self.assertIn("auth-refactor", proc.stdout)
-            self.assertIn("Needs you 2", proc.stdout)
+            # In a tab, the answer has no view to show again, and Escape does not close the view.
+            self.assertTrue(state.handle_key("a"))
+            self.assertEqual(state.result_action, {"action": "allow_request", "handle": 7})
+            state.send_action(state.result_action)
+            state.acts[0].wait(timeout=30)
+            self.assertFalse(state.reap_actions())
+            self.assertEqual(state.acts, [])
+            self.assertEqual(
+                json.loads(sent.read_text()), {"token": "tok-2", "action": {"action": "allow_request", "handle": 7}}
+            )
+            state.chip = "needs"
+            state.filter_text = "auth"
+            self.assertFalse(state.handle_key("\x1b"))
+            self.assertEqual((state.chip, state.filter_text), ("all", ""))
+            self.assertTrue(state.handle_key("q"))
+            # An action that fails shows its problem in the status line.
+            state.act_cmd = [sys.executable, "-I", "-c", "import sys; sys.stderr.write('act: refused'); sys.exit(2)"]
+            state.send_action({"action": "dispatch"})
+            state.acts[0].wait(timeout=30)
+            self.assertTrue(state.reap_actions())
+            self.assertIn("act: refused", state.status_msg)
+
+    def set_size(self, fd, cols, rows):
+        fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+
+    def frame_after(self, fd, *marks, deadline=20.0, each=None):
+        """Reads the output of the view until its last frame shows each of MARKS, and returns its plain rows.
+        Calls EACH between the reads."""
+        data = b""
+        end = time.monotonic() + deadline
+        while time.monotonic() < end:
+            if each:
+                each()
+            ready, _, _ = select.select([fd], [], [], 0.05)
+            if ready:
+                try:
+                    data += os.read(fd, 65536)
+                except OSError:
+                    break
+            last = data.decode("utf-8", errors="replace").rpartition("\x1b[H")[2]
+            rows = re.sub(r"\x1b\[[0-9;?<]*[A-Za-z]", "", last).split("\r\n")
+            if all(any(mark in row for row in rows) for mark in marks):
+                return rows
+        self.fail(f"the view did not show {marks!r}")
+
+    def view_in_terminal(self, args, env, cols=100, rows=30):
+        """Starts the Fleet Deck in a terminal of its own. Returns its process and the descriptor of the terminal."""
+        master, slave = pty.openpty()
+        self.set_size(slave, cols, rows)
+        proc = subprocess.Popen(
+            [sys.executable, "-I", str(TOOLS_DIR / "fleet_deck.py"), *args],
+            stdin=slave, stdout=slave, stderr=subprocess.PIPE, start_new_session=True,
+            env=isolated_env(env),
+            preexec_fn=lambda: fcntl.ioctl(0, termios.TIOCSCTTY, 0),
+        )
+        os.close(slave)
+
+        def stop():
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            proc.stderr.close()
+            os.close(master)
+
+        self.addCleanup(stop)
+        return proc, master
+
+    def close_view(self, proc, master):
+        """Closes the view with `q`. Reads its output on, so the view does not wait for room in its terminal."""
+        os.write(master, b"q")
+        end = time.monotonic() + 20
+        while proc.poll() is None and time.monotonic() < end:
+            ready, _, _ = select.select([master], [], [], 0.05)
+            if ready:
+                try:
+                    os.read(master, 65536)
+                except OSError:
+                    break
+        self.assertEqual(proc.wait(timeout=5), 0, proc.stderr.read())
+
+    def test_tab_view_follows_the_size_of_its_terminal_and_stays_open_after_an_answer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sent = Path(tmp) / "sent.json"
+            save = "import sys; open(sys.argv[1], 'w').write(sys.stdin.read())"
+            proc, master = self.view_in_terminal(
+                ["--tab", "fleet", "--act-cmd", json.dumps([sys.executable, "-I", "-c", save, str(sent)])],
+                {"AFTERGLOW_DECK_SNAPSHOT": json.dumps(fleet_snapshot()), "AFTERGLOW_DECK_TOKEN": "tok-3"},
+            )
+            self.frame_after(master, "q Close")
+            # The terminal gets a new size: the view draws again at that size.
+            self.set_size(master, 56, 24)
+            os.kill(proc.pid, signal.SIGWINCH)
+            os.write(master, b"t")
+            narrow = self.frame_after(master, "AGENT", "q Close")
+            self.assertEqual(len(narrow), 24)
+            for row in narrow:
+                self.assertEqual(fleet_deck.display_width(row), 56, row)
+            # An answer goes to the act command, and the view shows on.
+            os.write(master, b"a")
+            end = time.monotonic() + 20
+            while not (sent.exists() and sent.read_text()) and time.monotonic() < end:
+                time.sleep(0.05)
+            self.assertEqual(json.loads(sent.read_text())["action"]["action"], "allow_request")
+            self.assertEqual(json.loads(sent.read_text())["token"], "tok-3")
+            self.assertIsNone(proc.poll())
+            self.close_view(proc, master)
+
+    def test_view_reads_the_live_snapshot_while_keys_come(self):
+        fresh = fleet_snapshot()
+        fresh["agents"][0]["name"] = "renamed-agent"
+        cmd = [sys.executable, "-I", "-c", "import sys; sys.stdout.write(sys.argv[1])", json.dumps(fresh)]
+        proc, master = self.view_in_terminal(
+            ["--tab", "fleet", "--snapshot-cmd", json.dumps(cmd), "--refresh", "0.5"],
+            {"AFTERGLOW_DECK_SNAPSHOT": json.dumps(fleet_snapshot())},
+        )
+        # A key each 50 ms, as a key that repeats: the view still reads the snapshot.
+        self.frame_after(master, "renamed-agent", each=lambda: os.write(master, b"g"))
+        self.close_view(proc, master)
+
+    def test_dashboard_options_and_commands_match_init_luau(self):
+        manifest = json.loads((ROOT / "package.json").read_text(encoding="utf-8"))
+        config = manifest["config"]
+        self.assertEqual((config["dashboard"], config["dashboard_view"], config["sidebar"]), ("tab", "grid", "auto"))
+        self.assertNotIn("dashboard_size", config)
+        source = (ROOT / "init.luau").read_text(encoding="utf-8")
+        self.assertIn("dashboard = { tab = true, overlay = true, off = true }", source)
+        self.assertIn("dashboard_view = { grid = true, table = true }", source)
+        self.assertIn('dashboard = "tab"', source)
+        for command in ("dashboard", "snapshot", "act", "deck"):
+            self.assertIn(command, manifest["commands"])
+            self.assertIn(f'command == "{command}"', source)
+        # A view sends its token on its standard input.
+        for command in ("snapshot", "act"):
+            self.assertTrue(manifest["commands"][command].get("stdin"), command)
+            self.assertNotIn("palette", manifest["commands"][command])
+        deck = (ROOT / "deck.luau").read_text(encoding="utf-8")
+        for flag in ("--snapshot-cmd", "--act-cmd", "--refresh", "--view", "--tab"):
+            self.assertIn(f'"{flag}"', deck)
+        self.assertIn("AFTERGLOW_DECK_TOKEN", deck)
 
 
 class InstallHooksTest(unittest.TestCase):

@@ -72,8 +72,7 @@ Opts.Defaults = {
     dispatch_watch = "",
     auto_spawn = true,
     auto_spawn_open = "tab",
-    dashboard = true,
-    dashboard_size = "popup",
+    dashboard = "tab",
     dashboard_view = "grid",
     dashboard_refresh_seconds = 2,
     footer_hints = {},
@@ -98,7 +97,7 @@ Opts.Ranges = {
     needs_refresh_seconds = { 5, 300 },
     panel_refresh_seconds = { 5, 300 },
     dispatch_refresh_seconds = { 5, 300 },
-    dashboard_refresh_seconds = { 0, 60 },
+    dashboard_refresh_seconds = { 1, 60 },
     signal_channel = { 0, 7 },
 }
 Opts.MaxTextOption = {
@@ -117,7 +116,7 @@ Opts.EnumOptions = {
     inspector_tab = { changes = true, pr = true, worktrees = true, needs = true },
     review_submit_mode = { ask = true, submit = true, paste = true },
     auto_spawn_open = { tab = true, detached = true },
-    dashboard_size = { popup = true, pane = true },
+    dashboard = { tab = true, overlay = true, off = true },
     dashboard_view = { grid = true, table = true },
 }
 Opts.NoControlText = {
@@ -177,6 +176,10 @@ local function normalizeConfig(raw: any): { [string]: any }
         end
     end
     out.footer_hints = normalizeHints(out.footer_hints)
+    -- The dashboard shows the fleet, so the sidebar shows only without it, unless the user set the option.
+    if type(source.sidebar) ~= "boolean" then
+        out.sidebar = out.dashboard == "off"
+    end
     return out
 end
 
@@ -715,6 +718,7 @@ local function flush(out: { any }, terminal: any, limit: number?): number
             local tbSpec = nil
             if topbarOn(window.id) then
                 local tbFirst
+                local fleetPane = deckMod.dashboardPane(ds, terminal, window.id)
                 tbSpec, tbFirst = topbar.build(
                     terminal,
                     window,
@@ -727,7 +731,9 @@ local function flush(out: { any }, terminal: any, limit: number?): number
                     extraNeeds,
                     inspector.needsCount(terminal, panesMeta, needs),
                     sidebarOn(window.id),
-                    ds.tab_scroll[window.id]
+                    ds.tab_scroll[window.id],
+                    config.dashboard == "tab",
+                    fleetPane and fleetPane.tab_id or nil
                 )
                 ds.tab_first[window.id] = tbFirst
                 if ds.tab_scroll[window.id] ~= nil then
@@ -774,7 +780,8 @@ local function flush(out: { any }, terminal: any, limit: number?): number
         livePane[pane.id] = true
         local spec = nil
         local colors = themeOf[pane.window]
-        if colors and headersOn(pane.window) then
+        -- The dashboard tab is no agent: its pane has no header.
+        if colors and headersOn(pane.window) and ds.dashboard_tab[pane.window] ~= pane.id then
             st.useTheme(colors)
             local g = pane.cwd and Async.gitCache[pane.cwd] or nil
             local pr = lookupPr(g)
@@ -1501,6 +1508,7 @@ local function deckContext(): { [string]: any }
             maybeRunSources(o, true)
             redraw(o, fresh, true)
         end,
+        dashboard_title = topbar.FleetTabLabel,
         -- The roles and the states of the theme of the window of @p pane, or nil.
         theme = function(pane: any, terminal: any): any?
             for _, window in ipairs(terminal.windows or {}) do
@@ -1516,12 +1524,21 @@ end
 
 -- The tab that the Fleet Deck opens on: the dashboard, unless the dashboard option is off.
 local function deckHome(): string
-    return config.dashboard and "fleet" or "tasks"
+    return config.dashboard ~= "off" and "fleet" or "tasks"
 end
 
 -- Opens the interactive Fleet Deck Mission Control overlay on @p initialTab.
 local function openDeck(out: { any }, pane: any, terminal: any, initialTab: string?): string?
     return deckMod.run(deckContext(), out, pane, terminal, initialTab or deckHome())
+end
+
+-- Shows the fleet dashboard as the option `dashboard` says: its pinned tab, or
+-- the Fleet Deck overlay on the Fleet tab.
+local function openDashboard(out: { any }, pane: any, terminal: any): string?
+    if config.dashboard == "tab" then
+        return deckMod.openTab(deckContext(), out, pane, terminal)
+    end
+    return openDeck(out, pane, terminal, "fleet")
 end
 
 local function createWorktreeAndSpawn(out: { any }, anchor: any, sampleCwd: string)
@@ -1978,6 +1995,7 @@ function script.on_pane_closed(ev)
     -- The runs of its requests end with no answer: the agent asks in its terminal.
     reqMod.dropPane(requests, id, "the pane closed", tick)
     requests.ended[id] = nil
+    deckMod.paneClosed(ds, id)
     panesMeta[id] = nil
     State.lastSignal[id] = nil
     Async.jobs["subscan:" .. tostring(id)] = nil
@@ -2951,8 +2969,19 @@ function script.on_dock_click(ev)
             afterglow.await(afterglow.end_key_mode())
         end
         local deckTab = string.match(item, "^open_deck:(%a+)$")
+        if not deckTab and config.dashboard == "tab" then
+            -- The Deck button shows the dashboard tab. The Deck overlay stays on its key and its command.
+            openDashboard(out, ev.pane, ev.terminal)
+            return redraw(out, ev.terminal, true)
+        end
         openDeck(out, ev.pane, ev.terminal, deckTab)
         return out
+    elseif item == "open_dashboard" and ev.pane then
+        if endModes() then
+            afterglow.await(afterglow.end_key_mode())
+        end
+        openDashboard(out, ev.pane, ev.terminal)
+        return redraw(out, ev.terminal, true)
     elseif item == "tab_scroll_left" then
         local cur = ds.tab_scroll[ev.window] or ds.tab_first[ev.window] or 1
         ds.tab_scroll[ev.window] = math.max(1, cur - 1)
@@ -3929,11 +3958,23 @@ function script.run_command(command, ev)
         reqMod.untouch(requests)
     end
 
-    if command == "deck" or command == "tasks" or command == "dashboard" then
+    if command == "dashboard" then
         if not target then
             return fail(ev, Lim.NoPane)
         end
-        local tabArg = if command == "tasks" then "tasks" elseif command == "dashboard" then "fleet" else (ev.args and ev.args[1])
+        if config.dashboard == "off" then
+            return fail(ev, "dashboard: the dashboard option is off. Run deck fleet for the overlay", 2)
+        end
+        local err = openDashboard(out, target, ev.terminal)
+        if err then
+            appendAll(out, fail(ev, err))
+        end
+        return redraw(out, ev.terminal, true)
+    elseif command == "deck" or command == "tasks" then
+        if not target then
+            return fail(ev, Lim.NoPane)
+        end
+        local tabArg = if command == "tasks" then "tasks" else (ev.args and ev.args[1])
         local validTabs: { [string]: boolean } = { fleet = true, tasks = true, bots = true, needs = true, changes = true, ops = true }
         if tabArg ~= nil and not validTabs[tabArg] then
             return fail(ev, "usage: deck [fleet|tasks|bots|needs|changes|ops]", 2)
@@ -3944,15 +3985,20 @@ function script.run_command(command, ev)
         end
         return out
     elseif command == "snapshot" then
-        -- The Fleet Deck reads its live data with this command. It changes nothing.
-        if not target then
-            return fail(ev, Lim.NoPane)
-        end
-        local snapshot = deckMod.snapshotJson(deckContext(), target, ev.terminal)
+        -- A view of the Fleet Deck reads its live data with this command. It changes nothing.
+        local snapshot = deckMod.snapshotJson(deckContext(), ev.stdin, ev.terminal)
         if not snapshot then
-            return fail(ev, "snapshot: the pane does not show the Fleet Deck", 2)
+            return fail(ev, "snapshot: only a view of the Fleet Deck reads the snapshot", 2)
         end
         return { afterglow.output(ev, snapshot .. "\n") }
+    elseif command == "act" then
+        -- The dashboard tab acts with this command, and stays open.
+        local err = deckMod.act(deckContext(), out, ev.stdin, ev.terminal)
+        if err then
+            return fail(ev, err, 2)
+        end
+        add(out, afterglow.output(ev, "ok\n"))
+        return out
     elseif command == "dispatch" then
         if not extMod.argv(config.dispatch_command) then
             return fail(ev, "dispatch_command is not configured", 2)

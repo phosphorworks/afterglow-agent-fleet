@@ -13,6 +13,9 @@ local MaxTabs = 24
 local MaxTabTitleCols = 22
 local MinTabTitleCols = 6
 
+-- The label of the pinned dashboard tab.
+M.FleetTabLabel = "◆ Fleet"
+
 -- The label of a tab: the agent name of its active pane, else of its first
 -- pane with an agent name, else its title.
 function M.tabTitle(terminal: any, panesMeta: { [number]: st.PaneMeta }, tab: any, index: number): string
@@ -163,7 +166,9 @@ function M.build(
     extraNeeds: number?,
     tabEntries: number?,
     sidebarOpen: boolean?,
-    scrollStart: number?
+    scrollStart: number?,
+    fleetPinned: boolean?,
+    fleetTab: number?
 ): (any, number)
     local runs = {}
     local cols = dockCols or window.cols or 100
@@ -185,12 +190,38 @@ function M.build(
     local addButton = 4 -- " " and " + "
     local tabAvail = math.max(0, cols - st.displayWidth(sbIcon) - 1 - addButton - runsWidth(right) - 1)
 
-    local tabs = windowTabs(terminal, window.id)
+    -- The dashboard tab is pinned: it shows first, before the strip that scrolls. Without a
+    -- dashboard tab, its place opens one. The other tabs keep their numbers.
+    local tabs = {}
+    local nums: { number } = {}
+    local fleetActive = false
+    for i, tab in ipairs(windowTabs(terminal, window.id)) do
+        if fleetPinned and tab.id == fleetTab then
+            fleetActive = tab.active == true
+        else
+            table.insert(tabs, tab)
+            table.insert(nums, i)
+        end
+    end
+    if fleetPinned then
+        local item = fleetTab and ("tab:" .. tostring(fleetTab)) or "open_dashboard"
+        local isHover = hoveredItem == item
+        local label = " " .. M.FleetTabLabel .. " "
+        table.insert(runs, {
+            text = label,
+            fg = fleetActive and T.bar_bg or (isHover and T.text_strong or T.accent),
+            bg = fleetActive and T.accent or (isHover and T.hover_bg or T.accent_bg),
+            bold = true,
+            item = item,
+        })
+        table.insert(runs, { text = "│", fg = T.border, bg = T.bar_bg })
+        tabAvail = math.max(0, tabAvail - st.displayWidth(label) - 1)
+    end
     local titles: { string } = {}
     local visibleGuess = math.max(1, math.min(#tabs, math.floor(tabAvail / 16)))
     local budget = #tabs > 0 and math.clamp(math.floor(tabAvail / math.max(1, visibleGuess)) - 7, MinTabTitleCols, MaxTabTitleCols) or MaxTabTitleCols
     for i, tab in ipairs(tabs) do
-        titles[i] = st.truncate(M.tabTitle(terminal, panesMeta, tab, i), budget)
+        titles[i] = st.truncate(M.tabTitle(terminal, panesMeta, tab, nums[i]), budget)
     end
 
     local active = 1
@@ -203,7 +234,7 @@ function M.build(
     local function spanWidth(f: number, l: number): number
         local w = 0
         for i = f, l do
-            w += tabWidth(i, titles[i])
+            w += tabWidth(nums[i], titles[i])
         end
         if f > 1 then
             w += 4 + #tostring(f - 1)
@@ -260,7 +291,7 @@ function M.build(
         local numFg = tab.active and T.accent or T.text_subtle
 
         table.insert(runs, { text = " " .. icon .. " ", fg = palette.text, bg = bg, bold = true, item = item })
-        table.insert(runs, { text = tostring(i) .. ":", fg = numFg, bg = bg, bold = tab.active, item = item })
+        table.insert(runs, { text = tostring(nums[i]) .. ":", fg = numFg, bg = bg, bold = tab.active, item = item })
         table.insert(runs, { text = titles[i] .. " ", fg = fg, bg = bg, bold = tab.active, item = item })
         if i < last then
             table.insert(runs, { text = "│", fg = T.rule, bg = T.bar_bg })
