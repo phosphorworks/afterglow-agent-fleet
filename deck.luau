@@ -20,6 +20,8 @@ local MaxAgents = 64
 local MaxAgentRows = 8
 -- An answer in the dashboard shows the dashboard again. This many answers of one run do.
 local MaxReopens = 64
+-- The seconds that a dashboard tab has to show after its launch. A second press in that time opens no second tab.
+local TabOpenSeconds = 10
 
 export type PendingWorker = {
     task_id: string,
@@ -29,6 +31,15 @@ export type PendingWorker = {
     umbrella: string,
     label: string,
     session: string?,
+}
+
+-- A view of the Fleet Deck: the pane that shows it, or 0 while its tab opens,
+-- and whether it is a tab, which stays open when it acts.
+export type DeckView = {
+    pane_id: number,
+    tab: boolean,
+    -- The time that the view started.
+    since: number,
 }
 
 export type DeckState = {
@@ -48,8 +59,12 @@ export type DeckState = {
     tab_first: { [number]: number },
     sidebar_width: { [number]: number },
     pending_workers: { [string]: PendingWorker },
-    -- The panes that show the Fleet Deck now, with the number of its overlays on each.
-    open_panes: { [number]: number },
+    -- The views of the Fleet Deck that show now, by the token that each one got.
+    views: { [string]: DeckView },
+    -- The pane of the dashboard tab of each window.
+    dashboard_tab: { [number]: number },
+    -- The number of tokens that this run of the script gave.
+    token_serial: number,
 }
 
 function M.new(): DeckState
@@ -70,7 +85,9 @@ function M.new(): DeckState
         tab_first = {},
         sidebar_width = {},
         pending_workers = {},
-        open_panes = {},
+        views = {},
+        dashboard_tab = {},
+        token_serial = 0,
     }
 end
 
@@ -821,15 +838,103 @@ local function buildSnapshot(ctx: any, pane: any, terminal: any): { [string]: an
     }
 end
 
--- The snapshot as JSON, for the `snapshot` command: the Fleet Deck reads it
--- while it shows. Only a pane that shows the Fleet Deck gets it, because it
--- holds the calls that wait for the user.
-function M.snapshotJson(ctx: any, pane: any, terminal: any): string?
+-- A token for a new view of the Fleet Deck. The view sends it with each
+-- command, so a program in another pane, which can name any pane, gets no
+-- snapshot and answers no request. The token is in the environment of the view only.
+local function newToken(ds: DeckState, ctx: any): string
+    ds.token_serial += 1
+    local parts = { string.format("%x", ds.token_serial), string.format("%x", math.floor(ctx.tick() * 1000) % 0x7fffffff) }
+    for _ = 1, 4 do
+        table.insert(parts, string.format("%08x", math.random(0, 0x7fffffff)))
+    end
+    return table.concat(parts, "-")
+end
+
+-- The view that has @p token and its pane, or nil when no such view shows.
+local function viewOf(ds: DeckState, token: any, terminal: any): (DeckView?, any?)
+    local view = type(token) == "string" and ds.views[token] or nil
+    if not view or view.pane_id == 0 then
+        return nil, nil
+    end
+    local pane = afterglow.panes(terminal, "pane", view.pane_id)[1]
+    if not pane then
+        return nil, nil
+    end
+    return view, pane
+end
+
+-- The token of the standard input of a command of a view: JSON with `token`.
+-- Returns the decoded input too.
+local function tokenInput(stdin: any): (string?, any?)
+    if type(stdin) ~= "string" or #stdin > 65536 then
+        return nil, nil
+    end
+    local ok, input = pcall(json.decode, stdin)
+    if not ok or type(input) ~= "table" or type(input.token) ~= "string" then
+        return nil, nil
+    end
+    return input.token, input
+end
+
+-- The snapshot as JSON, for the `snapshot` command: a view of the Fleet Deck
+-- reads it while it shows. Only a view gets it, because it holds the calls
+-- that wait for the user. @p stdin has the token of the view.
+function M.snapshotJson(ctx: any, stdin: any, terminal: any): string?
     local ds: DeckState = ctx.ds
-    if (ds.open_panes[pane.id] or 0) <= 0 then
+    local _, pane = viewOf(ds, (tokenInput(stdin)), terminal)
+    if not pane then
         return nil
     end
     return json.encode(buildSnapshot(ctx, pane, terminal))
+end
+
+-- Forgets the views of a pane that closed.
+function M.paneClosed(ds: DeckState, paneId: number)
+    for token, view in pairs(ds.views) do
+        if view.pane_id == paneId then
+            ds.views[token] = nil
+        end
+    end
+    for winId, id in pairs(ds.dashboard_tab) do
+        if id == paneId then
+            ds.dashboard_tab[winId] = nil
+        end
+    end
+end
+
+-- The pane of the dashboard tab of the window @p winId, or nil.
+function M.dashboardPane(ds: DeckState, terminal: any, winId: number?): any?
+    local id = winId and ds.dashboard_tab[winId] or nil
+    if not id then
+        return nil
+    end
+    local pane = afterglow.panes(terminal, "pane", id)[1]
+    if not pane or pane.window ~= winId then
+        return nil
+    end
+    return pane
+end
+
+-- The command of a view of the Fleet Deck, with the commands that it reads
+-- its live data with and that it acts with.
+local function viewArgv(ctx: any, initialTab: string?, tab: boolean): { string }
+    local config = ctx.config
+    local argv = { "python3", "-I", ctx.script_path, "--tab", initialTab or "tasks", "--view", config.dashboard_view }
+    local panelArgv = extMod.argv(config.panel_command)
+    if panelArgv then
+        table.insert(argv, "--panel-cmd")
+        table.insert(argv, json.encode(panelArgv))
+    end
+    -- A view has the socket and the pane ID of its pane, so `aglow run` in it reaches this script.
+    table.insert(argv, "--snapshot-cmd")
+    table.insert(argv, json.encode({ "aglow", "run", "agent-fleet", "snapshot" }))
+    table.insert(argv, "--refresh")
+    table.insert(argv, tostring(config.dashboard_refresh_seconds))
+    if tab then
+        table.insert(argv, "--act-cmd")
+        table.insert(argv, json.encode({ "aglow", "run", "agent-fleet", "act" }))
+    end
+    return argv
 end
 
 -- The view of the dashboard that an answer left, to show it again: only the
@@ -851,83 +956,25 @@ local function cleanResume(raw: any): { [string]: any }?
     return resume
 end
 
--- Opens the Fleet Deck overlay one time and executes the host action that it
--- returns. Returns the problem, if any. Returns the view to show again when
--- the action was an answer in the dashboard, and the terminal after the overlay.
-local function runOnce(ctx: any, out: { any }, pane: any, terminal: any, initialTab: string?, resume: any?): (string?, any?, any)
+-- Executes the host action @p act of a view of the Fleet Deck on @p livePane.
+-- @p live is true for a tab, which shows while the action runs. Returns the
+-- view to show again when the action was an answer in the dashboard of an
+-- overlay, and the terminal after the action.
+local function perform(ctx: any, out: { any }, livePane: any, fresh: any, act: any, live: boolean): (any?, any)
     local ds: DeckState = ctx.ds
     local config = ctx.config
-    local scriptPath = ctx.script_path
-
-    local snapObj = buildSnapshot(ctx, pane, terminal)
-    local snapJson = json.encode(snapObj)
-    if #snapJson > MaxSnapshotBytes then
-        -- Stay under OverlaySpec's 64 KiB env limit; fleet_deck.py fetches fresh panel via --panel-cmd.
-        snapObj.panel = {}
-        snapJson = json.encode(snapObj)
-    end
-    if #snapJson > MaxSnapshotBytes then
-        -- The first read of the live snapshot gives the agents.
-        snapObj.agents = {}
-        snapJson = json.encode(snapObj)
-    end
-
-    local argv = { "python3", "-I", scriptPath, "--tab", initialTab or "tasks", "--view", config.dashboard_view }
-    local panelArgv = extMod.argv(config.panel_command)
-    if panelArgv then
-        table.insert(argv, "--panel-cmd")
-        table.insert(argv, json.encode(panelArgv))
-    end
-    if config.dashboard_refresh_seconds > 0 then
-        -- The overlay has the socket and the pane ID of its pane, so `aglow run` in it reaches this script.
-        table.insert(argv, "--snapshot-cmd")
-        table.insert(argv, json.encode({ "aglow", "run", "agent-fleet", "snapshot" }))
-        table.insert(argv, "--refresh")
-        table.insert(argv, tostring(config.dashboard_refresh_seconds))
-    end
-
-    local env: { [string]: string } = { AFTERGLOW_DECK_SNAPSHOT = snapJson }
-    if resume then
-        env.AFTERGLOW_DECK_RESUME = json.encode(resume)
-    end
-    local spec: { [string]: any } = {
-        border = true,
-        capture = "file",
-        title = "Fleet Deck",
-        footer = "0-5 Tabs · / Filter · Enter Action · r Refresh · q Close",
-        env = env,
-    }
-    if config.dashboard_size ~= "pane" then
-        spec.width = "88%"
-        spec.height = "84%"
-    end
-    local overlay = afterglow.overlay(pane, argv, spec)
-    ds.open_panes[pane.id] = (ds.open_panes[pane.id] or 0) + 1
-    local data, err, fresh = ctx.awaitFresh(overlay, terminal)
-    ds.open_panes[pane.id] = if (ds.open_panes[pane.id] or 0) > 1 then ds.open_panes[pane.id] - 1 else nil
-    local livePane = (pane and afterglow.panes(fresh, "pane", pane.id)[1])
-        or (fresh.active_pane and fresh.active_pane ~= 0 and afterglow.panes(fresh, "pane", fresh.active_pane)[1])
-        or pane
-    if err and err.code ~= "canceled" then
-        ctx.add(out, afterglow.notify("Agent Fleet", "Fleet Deck failed: " .. (err.message or err.code or "error"), livePane))
-        ctx.refresh(out, fresh)
-        return err.message or "Fleet Deck failed", nil, fresh
-    end
-
-    local rawOut = data and type(data.stdout) == "string" and data.stdout or ""
-    if rawOut == "" then
-        ctx.refresh(out, fresh)
-        return nil, nil, fresh
-    end
-    local act = json.decode(rawOut)
-    if type(act) ~= "table" or type(act.action) ~= "string" then
-        ctx.refresh(out, fresh)
-        return nil, nil, fresh
-    end
     -- The Fleet tab names the pane of its agent. The other tabs act on the pane of the overlay.
     local actPane = livePane
     if act.action ~= "focus_pane" and tonumber(act.pane_id) then
         actPane = afterglow.panes(fresh, "pane", tonumber(act.pane_id))[1] or livePane
+    end
+
+    -- A tab acts while it shows: the overlay of a diff or of a pull request opens on the
+    -- pane of the agent, so that pane shows first.
+    local function showActPane()
+        if live and actPane and livePane and actPane.id ~= livePane.id then
+            afterglow.await(afterglow.focus(actPane))
+        end
     end
 
     local providerBin = (type(config.panel_command) == "table" and type(config.panel_command[1]) == "string" and config.panel_command[1])
@@ -945,9 +992,11 @@ local function runOnce(ctx: any, out: { any }, pane: any, terminal: any, initial
             ctx.add(out, afterglow.focus(target))
         end
     elseif act.action == "open_diff" and actPane then
+        showActPane()
         local fileArg = type(act.file) == "string" and act.file ~= "" and act.file or nil
         ctx.runDiff(out, actPane, fresh, nil, fileArg)
     elseif act.action == "open_pr" and actPane and actPane.cwd then
+        showActPane()
         local gNow = ctx.gitCache[actPane.cwd]
         local cwd = (gNow and gNow.wt_root ~= "" and gNow.wt_root) or actPane.cwd
         ctx.runOpenOrCreatePr(out, actPane, cwd, ctx.lookupPr(gNow))
@@ -1018,9 +1067,9 @@ local function runOnce(ctx: any, out: { any }, pane: any, terminal: any, initial
         end
         -- An answer in the Fleet tab: the dashboard shows again, with the next request. The
         -- answer queued no effect, so nothing waits for the end of this run.
-        local resumeNext = act.reopen == true and cleanResume(act.resume) or nil
+        local resumeNext = not live and act.reopen == true and cleanResume(act.resume) or nil
         if resumeNext and livePane then
-            return nil, resumeNext, fresh
+            return resumeNext, fresh
         end
     elseif act.action == "exec_need" then
         -- Route external need actions strictly through live needGeneration and validated action argv.
@@ -1039,8 +1088,73 @@ local function runOnce(ctx: any, out: { any }, pane: any, terminal: any, initial
         end
     end
 
-    ctx.refresh(out, fresh)
-    return nil, nil, fresh
+    return nil, fresh
+end
+
+-- Opens the Fleet Deck overlay one time and executes the host action that it
+-- returns. Returns the problem, if any. Returns the view to show again when
+-- the action was an answer in the dashboard, and the terminal after the overlay.
+local function runOnce(ctx: any, out: { any }, pane: any, terminal: any, initialTab: string?, resume: any?): (string?, any?, any)
+    local ds: DeckState = ctx.ds
+
+    local snapObj = buildSnapshot(ctx, pane, terminal)
+    local snapJson = json.encode(snapObj)
+    if #snapJson > MaxSnapshotBytes then
+        -- Stay under OverlaySpec's 64 KiB env limit; fleet_deck.py fetches fresh panel via --panel-cmd.
+        snapObj.panel = {}
+        snapJson = json.encode(snapObj)
+    end
+    if #snapJson > MaxSnapshotBytes then
+        -- The first read of the live snapshot gives the agents.
+        snapObj.agents = {}
+        snapJson = json.encode(snapObj)
+    end
+
+    local argv = viewArgv(ctx, initialTab, false)
+    local token = newToken(ds, ctx)
+
+    local env: { [string]: string } = { AFTERGLOW_DECK_SNAPSHOT = snapJson, AFTERGLOW_DECK_TOKEN = token }
+    if resume then
+        env.AFTERGLOW_DECK_RESUME = json.encode(resume)
+    end
+    local spec: { [string]: any } = {
+        border = true,
+        capture = "file",
+        title = "Fleet Deck",
+        footer = "0-5 Tabs · / Filter · Enter Action · r Refresh · q Close",
+        width = "88%",
+        height = "84%",
+        env = env,
+    }
+    local overlay = afterglow.overlay(pane, argv, spec)
+    ds.views[token] = { pane_id = pane.id, tab = false, since = ctx.tick() }
+    local data, err, fresh = ctx.awaitFresh(overlay, terminal)
+    ds.views[token] = nil
+    local livePane = (pane and afterglow.panes(fresh, "pane", pane.id)[1])
+        or (fresh.active_pane and fresh.active_pane ~= 0 and afterglow.panes(fresh, "pane", fresh.active_pane)[1])
+        or pane
+    if err and err.code ~= "canceled" then
+        ctx.add(out, afterglow.notify("Agent Fleet", "Fleet Deck failed: " .. (err.message or err.code or "error"), livePane))
+        ctx.refresh(out, fresh)
+        return err.message or "Fleet Deck failed", nil, fresh
+    end
+
+    local rawOut = data and type(data.stdout) == "string" and data.stdout or ""
+    if rawOut == "" then
+        ctx.refresh(out, fresh)
+        return nil, nil, fresh
+    end
+    local act = json.decode(rawOut)
+    if type(act) ~= "table" or type(act.action) ~= "string" then
+        ctx.refresh(out, fresh)
+        return nil, nil, fresh
+    end
+    local resumeNext, after = perform(ctx, out, livePane, fresh, act, false)
+    if resumeNext then
+        return nil, resumeNext, after
+    end
+    ctx.refresh(out, after)
+    return nil, nil, after
 end
 
 -- Opens the interactive Fleet Deck overlay on @p initialTab and executes the
@@ -1068,6 +1182,77 @@ function M.run(ctx: any, out: { any }, pane: any, terminal: any, initialTab: str
         end
     end
     ctx.refresh(out, terminal)
+    return nil
+end
+
+-- Shows the dashboard tab of the window of @p pane: the Fleet Deck in a tab of
+-- its own, first in the window. Opens the tab when the window has none.
+-- Returns the problem, if any.
+function M.openTab(ctx: any, out: { any }, pane: any, terminal: any): string?
+    local ds: DeckState = ctx.ds
+    if not ctx.script_path or ctx.script_path == "" then
+        local msg = "Fleet Deck asset is not configured"
+        ctx.add(out, afterglow.notify("Agent Fleet", msg, pane))
+        return msg
+    end
+    local winId = pane.window
+    local shown = M.dashboardPane(ds, terminal, winId)
+    if shown then
+        ctx.add(out, afterglow.focus(shown))
+        return nil
+    end
+    local now: number = ctx.tick()
+    for pending, view in pairs(ds.views) do
+        if view.tab and view.pane_id == 0 then
+            if now - view.since < TabOpenSeconds then
+                -- A tab opens now: a second press opens no second tab.
+                return nil
+            end
+            -- The run that opened this tab ended before the tab showed.
+            ds.views[pending] = nil
+        end
+    end
+    local token = newToken(ds, ctx)
+    local view: DeckView = { pane_id = 0, tab = true, since = now }
+    ds.views[token] = view
+    -- The tab reads its first snapshot with its token: its environment holds no data of the fleet.
+    local cwd = type(pane.cwd) == "string" and pane.cwd ~= "" and pane.cwd or nil
+    local created, err, fresh = ctx.awaitFresh(afterglow.new_tab(pane, cwd, viewArgv(ctx, "fleet", true), {
+        env = { AFTERGLOW_DECK_TOKEN = token },
+    }), terminal)
+    if not created or not created.pane_id then
+        ds.views[token] = nil
+        local msg = "The fleet dashboard did not open: " .. ((err and (err.message or err.code)) or "error")
+        ctx.add(out, afterglow.notify("Agent Fleet", msg, pane))
+        return msg
+    end
+    view.pane_id = created.pane_id
+    ds.dashboard_tab[winId] = created.pane_id
+    local tabPane = afterglow.panes(fresh, "pane", created.pane_id)[1]
+    if tabPane then
+        ctx.add(out, afterglow.set_title(tabPane, ctx.dashboard_title))
+        ctx.add(out, afterglow.move_tab(tabPane, 0))
+    end
+    ctx.refresh(out, fresh)
+    return nil
+end
+
+-- The command `act`: executes the host action that a dashboard tab sends on
+-- its standard input, as JSON with its token and the action. The tab stays
+-- open. Returns the problem, if any.
+function M.act(ctx: any, out: { any }, stdin: any, terminal: any): string?
+    local ds: DeckState = ctx.ds
+    local token, input = tokenInput(stdin)
+    local view, pane = viewOf(ds, token, terminal)
+    if not view or not view.tab or not pane then
+        return "act: only the fleet dashboard tab runs this command"
+    end
+    local act = input.action
+    if type(act) ~= "table" or type(act.action) ~= "string" then
+        return "act: the input has no action"
+    end
+    local _, fresh = perform(ctx, out, pane, terminal, act, true)
+    ctx.refresh(out, fresh)
     return nil
 end
 

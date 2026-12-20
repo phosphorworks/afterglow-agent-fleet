@@ -138,10 +138,28 @@ FLEET_CHIPS = [
     ("idle", "○ ", "Idle"),
 ]
 # The narrowest card of the grid, and the widths from which the grid shows whole cards and the drawer.
+FLEET_HINTS = [
+    "hjkl Move",
+    "Enter Go to pane",
+    "a Allow",
+    "d Deny",
+    "n Next ▲",
+    "t Grid/Table",
+    "c State",
+    "/ Filter",
+    "v Diff",
+    "o PR",
+    "s Spawn task",
+    "q Close",
+]
 FLEET_CARD_COLS = 40
 FLEET_WIDE_COLS = 76
 FLEET_DRAWER_COLS = 150
 FLEET_DRAWER_WIDTH = 52
+# A tab closes after this many reads of the snapshot in a row that the fleet refused.
+MAX_SNAPSHOT_MISSES = 5
+# The seconds from an action of a tab to the read of the snapshot that shows its result.
+ACT_REFRESH_DELAY = 0.3
 
 
 def chip_of(state):
@@ -310,13 +328,19 @@ def parse_json_safe(raw, fallback=None):
         return fallback
 
 
-def run_panel_cmd(argv, timeout=5.0):
-    if not isinstance(argv, list) or not argv or not all(isinstance(a, str) and a for a in argv):
+def valid_argv(argv):
+    return isinstance(argv, list) and bool(argv) and all(isinstance(a, str) and a for a in argv)
+
+
+def run_panel_cmd(argv, timeout=5.0, payload=None):
+    """Runs @p argv and returns the JSON object that it prints, or None. @p payload goes to its standard input as JSON."""
+    if not valid_argv(argv):
         return None
     try:
         proc = subprocess.run(
             argv,
-            stdin=subprocess.DEVNULL,
+            input=json.dumps(payload) if payload is not None else None,
+            stdin=subprocess.DEVNULL if payload is None else None,
             capture_output=True,
             text=True,
             timeout=timeout,
@@ -350,10 +374,26 @@ def task_status(t):
 
 
 class DeckState:
-    def __init__(self, snapshot, panel_cmd=None, initial_tab="tasks", snapshot_cmd=None, view="grid", resume=None):
+    def __init__(
+        self,
+        snapshot,
+        panel_cmd=None,
+        initial_tab="tasks",
+        snapshot_cmd=None,
+        view="grid",
+        resume=None,
+        act_cmd=None,
+        token="",
+    ):
         self.snapshot = safe_dict(snapshot)
         self.panel_cmd = panel_cmd if isinstance(panel_cmd, list) and panel_cmd else None
         self.snapshot_cmd = snapshot_cmd if isinstance(snapshot_cmd, list) and snapshot_cmd else None
+        # A view in a tab acts with act_cmd and stays open. A view in an overlay ends with its action.
+        self.act_cmd = act_cmd if valid_argv(act_cmd) else None
+        # The token that the fleet gave this view. The commands of the view send it.
+        self.token = token if isinstance(token, str) else ""
+        self.acts = []
+        self.snapshot_misses = 0
         # The Fleet tab: its view, its state chip, the item that the cursor is on, the columns
         # of the grid and the click targets of the last frame.
         self.view = view if view in FLEET_VIEWS else "grid"
@@ -403,15 +443,53 @@ class DeckState:
         """Reads the live snapshot from snapshot_cmd. Returns whether the snapshot changed."""
         if not self.snapshot_cmd:
             return False
-        fresh = run_panel_cmd(self.snapshot_cmd, timeout=3.0)
-        if fresh is None or fresh == self.snapshot:
+        fresh = run_panel_cmd(self.snapshot_cmd, timeout=3.0, payload={"token": self.token})
+        if fresh is None:
+            self.snapshot_misses += 1
             return False
+        self.snapshot_misses = 0
+        if fresh == self.snapshot:
+            return False
+        if fresh.get("theme") != self.snapshot.get("theme"):
+            apply_theme(fresh.get("theme"))
         self.snapshot = fresh
         panel = safe_dict(fresh.get("panel"))
         if panel:
             self.panel = panel
         self._follow_fleet_key()
         return True
+
+    def send_action(self, action):
+        """Sends @p action to the fleet with act_cmd. The view does not wait for its end: an action can show a dialog."""
+        try:
+            proc = subprocess.Popen(
+                self.act_cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+            )
+            proc.stdin.write(json.dumps({"token": self.token, "action": action}))
+            proc.stdin.close()
+        except OSError as exc:
+            self.status_msg = " The action did not start: %s" % sanitize(str(exc))
+            return
+        self.acts.append(proc)
+
+    def reap_actions(self):
+        """Takes the actions that ended. Returns whether one of them failed, with its problem in the status line."""
+        failed = False
+        for proc in list(self.acts):
+            if proc.poll() is None:
+                continue
+            self.acts.remove(proc)
+            problem = sanitize(proc.stderr.read()).strip()
+            proc.stderr.close()
+            if proc.returncode != 0:
+                self.status_msg = " " + (problem or "The action failed.")
+                failed = True
+        return failed
 
     # ---- Fleet tab ---------------------------------------------------------
 
@@ -492,7 +570,7 @@ class DeckState:
     def _fleet_action(self, action, reopen=False):
         """Ends the frame with @p action. With reopen, the fleet shows the dashboard again after it."""
         self._note_fleet_key()
-        if reopen:
+        if reopen and not self.act_cmd:
             action = dict(action, reopen=True, resume=self.resume())
         self.result_action = action
         return True
@@ -907,7 +985,16 @@ class DeckState:
         self.status_msg = ""
         if key.startswith("MOUSE:"):
             _, button, col, row = key.split(":")
-            return self.handle_mouse(int(button), int(col), int(row))
+            ended = self.handle_mouse(int(button), int(col), int(row))
+            # The next live snapshot keeps the cursor on the item that the pointer chose.
+            self._note_fleet_key()
+            return ended
+        if key == "\x1b" and self.act_cmd:
+            # A tab stays: Escape takes the filter and the chip off, and only `q` closes the tab.
+            self.filter_text = ""
+            self.chip = "all"
+            self.clamp_cursor()
+            return False
         if key in ("q", "\x1b"):
             return True
         if key == "/":
@@ -1091,9 +1178,12 @@ def render_lines(state, cols, rows, ansi=True):
     # Bottom rule
     lines.append(bg_line(sty(FG_BORDER, "─" * cols), BG_MAIN))
 
-    # Footer help bar
+    # Footer help bar. The Fleet tab shows the hints that fit, the first ones first, and always the last one.
+    fleet_hints = FLEET_HINTS[:-1]
+    while fleet_hints and display_width(" " + " · ".join(fleet_hints + FLEET_HINTS[-1:])) > cols:
+        fleet_hints = fleet_hints[:-1]
     hints_by_tab = {
-        "fleet": " hjkl Move · Enter Go to pane · a Allow · d Deny · n Next ▲ · t Grid/Table · c State · v Diff · o PR · / Filter · q Close",
+        "fleet": " " + " · ".join(fleet_hints + FLEET_HINTS[-1:]),
         "tasks": " j/k Move · Enter Focus · s Spawn · n New · g Give · x Cancel · / Filter · r Refresh · q Close",
         "bots": " j/k Move · Enter Focus Bot Pane · / Filter · r Refresh · 1-5 Tabs · q Close",
         "needs": " j/k Move · a Allow · d Deny · Enter Focus Pane · / Filter · q Close",
@@ -1693,7 +1783,8 @@ def _drawer(item, width, height, sty):
         if rows:
             rows.append(([], []))
         rows.append(([(FG_MUTED + C_BOLD, title)], right or []))
-        rows.append(([(FG_BORDER, "─" * width)], []))
+        # A row keeps one column between its left part and its right part.
+        rows.append(([(FG_BORDER, "─" * (width - 1))], []))
 
     raw = item["raw"]
     color = state_fg(item["state"])
@@ -1915,7 +2006,8 @@ def run_tui(state, refresh_seconds=0.0):
         tty.setraw(fd)
         sys.stdout.write("\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h")
         sys.stdout.flush()
-        last_refresh = time.monotonic()
+        # A view with no snapshot in its environment reads it at once.
+        last_refresh = time.monotonic() if state.snapshot else float("-inf")
         while True:
             if dirty or resized[0]:
                 ts = os.get_terminal_size(fd)
@@ -1925,15 +2017,24 @@ def run_tui(state, refresh_seconds=0.0):
                 dirty = False
                 resized[0] = False
             key = read_key(fd)
-            if key is None:
-                # No key for 0.2 seconds: the time to read the live snapshot.
-                if refresh_seconds > 0 and not state.filtering and time.monotonic() - last_refresh >= refresh_seconds:
-                    dirty = state.refresh_snapshot()
-                    last_refresh = time.monotonic()
-                continue
-            if state.handle_key(key):
-                break
-            dirty = True
+            if key is not None:
+                if state.handle_key(key):
+                    if not (state.act_cmd and state.result_action):
+                        break
+                    # A tab stays open: the fleet runs the action, and the next snapshot shows its result.
+                    state.send_action(state.result_action)
+                    state.result_action = None
+                    last_refresh = time.monotonic() - refresh_seconds + ACT_REFRESH_DELAY
+                dirty = True
+            elif state.reap_actions():
+                dirty = True
+            # The live snapshot, also while keys come: keys that repeat do not hold the view on old data.
+            if refresh_seconds > 0 and not state.filtering and time.monotonic() - last_refresh >= refresh_seconds:
+                dirty = state.refresh_snapshot() or dirty
+                last_refresh = time.monotonic()
+                if state.act_cmd and state.snapshot_misses >= MAX_SNAPSHOT_MISSES:
+                    # The fleet does not know this tab: its script loaded again. The tab closes.
+                    break
     finally:
         sys.stdout.write("\x1b[?1006l\x1b[?1000l\x1b[?25h\x1b[?1049l")
         sys.stdout.flush()
@@ -1949,6 +2050,7 @@ def main(argv=None):
     parser.add_argument("--view", default="grid", help="View of the Fleet tab (grid|table)")
     parser.add_argument("--panel-cmd", default="", help="JSON argv list for panel refresh")
     parser.add_argument("--snapshot-cmd", default="", help="JSON argv list that prints the live snapshot")
+    parser.add_argument("--act-cmd", default="", help="JSON argv list that runs an action, for a view that stays open")
     parser.add_argument("--refresh", type=float, default=0.0, help="Seconds between reads of the live snapshot")
     parser.add_argument("--dump-tab", default="", help="Render one plain frame and exit (for tests)")
     parser.add_argument("--cols", type=int, default=120)
@@ -1965,6 +2067,8 @@ def main(argv=None):
         snapshot_cmd=parse_json_safe(args.snapshot_cmd, fallback=None),
         view=args.view,
         resume=parse_json_safe(os.environ.get("AFTERGLOW_DECK_RESUME", ""), fallback=None),
+        act_cmd=parse_json_safe(args.act_cmd, fallback=None),
+        token=os.environ.get("AFTERGLOW_DECK_TOKEN", ""),
     )
 
     if args.dump_tab:
