@@ -145,6 +145,110 @@ def nocti_panel_snapshot():
     }
 
 
+def fleet_snapshot():
+    """The agents of the snapshot, with every field that agentEntry of deck.luau writes."""
+    snap = nocti_panel_snapshot()
+    snap["agents"] = [
+        {
+            "pane_id": 21,
+            "name": "search-index",
+            "state": "working",
+            "step": "Write the schema migration",
+            "text": "Edit crates/index/src/schema.rs",
+            "progress": "3/6",
+            "context": 38,
+            "pr": "",
+            "port": "7700",
+            "age": "38s",
+            "unread": False,
+            "host": "",
+            "subagents": [{"name": "Explore", "state": "working", "text": "Find the callers of IndexWriter"}],
+            "git": {"repo": "example-app", "branch": "feat/search-index", "ins": 88, "dels": 12, "file_count": 0, "files": {}},
+        },
+        {
+            "pane_id": 14,
+            "name": "auth-refactor",
+            "state": "blocked",
+            "step": "Rebase onto main and push",
+            "text": "Waiting for permission: Bash",
+            "progress": "5/7",
+            "context": 71,
+            "pr": "",
+            "port": "",
+            "age": "4m",
+            "unread": False,
+            "host": "",
+            "subagents": {},
+            "git": {
+                "repo": "example-app",
+                "branch": "feat/auth-refactor",
+                "ins": 214,
+                "dels": 61,
+                "file_count": 11,
+                "files": [{"status": "M", "path": "crates/auth/src/session.rs", "ins": 96, "dels": 31}],
+            },
+            "pr_info": {
+                "number": 412,
+                "state": "OPEN",
+                "draft": True,
+                "review": "",
+                "pass": 6,
+                "fail": 0,
+                "pending": 2,
+                "checks": [{"bucket": "pending", "name": "integration"}],
+            },
+            "request": {
+                "handle": 7,
+                "kind": "permission",
+                "tool": "Bash",
+                "text": "git push origin feat/auth-refactor --force-with-lease",
+                "left": "0:52",
+                "questions": {},
+            },
+        },
+        {
+            "pane_id": 30,
+            "name": "docs-quickstart",
+            "state": "done",
+            "step": "",
+            "text": "Opened PR #415",
+            "progress": "",
+            "context": -1,
+            "pr": "#415",
+            "port": "",
+            "age": "7m",
+            "unread": True,
+            "host": "build-box",
+            "subagents": {},
+        },
+        {
+            "pane_id": 33,
+            "name": "billing-webhooks",
+            "state": "blocked",
+            "step": "Design the retry policy",
+            "text": "Question: which retry policy?",
+            "progress": "2/6",
+            "context": 44,
+            "pr": "",
+            "port": "",
+            "age": "2m",
+            "unread": False,
+            "host": "",
+            "subagents": {},
+            "request": {
+                "handle": 8,
+                "kind": "question",
+                "tool": "",
+                "text": "",
+                "left": "3:10",
+                "questions": [{"question": "Which retry policy?", "options": ["Exponential", "Fixed 30 s"]}],
+            },
+        },
+    ]
+    snap["theme"] = None
+    return snap
+
+
 def isolated_env(extra=None):
     env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
     if extra:
@@ -278,6 +382,250 @@ class FleetDeckTest(unittest.TestCase):
         self.assertIn("Build Slot 1", proc.stdout)
         self.assertIn("worker-T-3", proc.stdout)
         self.assertIn("mux:bg-worker", proc.stdout)
+
+
+class FleetDashboardTest(unittest.TestCase):
+    def rendered(self, cols, rows=40, view="grid", snapshot=None):
+        state = fleet_deck.DeckState(snapshot or fleet_snapshot(), initial_tab="fleet", view=view)
+        return state, fleet_deck.render_lines(state, cols, rows, ansi=False)
+
+    def test_agents_snapshot_contract_matches_deck_luau(self):
+        # Each field of the fixture is a field that agentEntry of deck.luau writes.
+        source = (ROOT / "deck.luau").read_text(encoding="utf-8")
+        entry = source[source.index("local function agentEntry") : source.index("local function agentsSnapshot")]
+        blocked = fleet_snapshot()["agents"][1]
+        keys = set(blocked) | set(blocked["git"]) | set(blocked["pr_info"]) | set(blocked["request"])
+        keys |= set(blocked["git"]["files"][0]) | set(blocked["pr_info"]["checks"][0])
+        keys |= {"name", "state", "text", "question", "options"}
+        for key in sorted(keys):
+            self.assertRegex(entry, r"\b%s = " % key, f"deck.luau does not write the field {key}")
+        self.assertIn("agents = agentsSnapshot(", source)
+
+    def test_fleet_tab_lists_agents_attention_first_with_all_fields(self):
+        state, lines = self.rendered(200)
+        self.assertEqual(
+            [it["raw"].get("name") or it["id"] for it in state.fleet_items()],
+            ["auth-refactor", "billing-webhooks", "search-index", "bg-worker", "docs-quickstart", "T-8"],
+        )
+        self.assertEqual(state.fleet_counts(), {"all": 5, "needs": 2, "working": 2, "done": 1, "idle": 0})
+        text = "\n".join(lines)
+        for expected in (
+            "0 Fleet (5)",
+            "Needs you 2",
+            "Rebase onto main and push",
+            "5/7",
+            "71%",
+            "feat/auth-refactor",
+            "+214 -61",
+            "#412 draft",
+            "git push origin feat/auth-refactor",
+            "--force-with-lease",
+            "a Allow",
+            "passes in 0:52",
+            "Which retry policy?",
+            "1 Exponential",
+            ":7700",
+            "Explore",
+            "@build-box",
+            "crates/auth/src/session.rs",
+            "+ 10 more files",
+            "integration",
+            "Fix login retry backoff",
+        ):
+            self.assertIn(expected, text)
+
+    def test_fleet_tab_fills_each_width_exactly(self):
+        for view in ("grid", "table"):
+            for cols in (56, 100, 200):
+                state, lines = self.rendered(cols, rows=30, view=view)
+                self.assertEqual(len(lines), 30, (view, cols))
+                for line in lines:
+                    self.assertEqual(fleet_deck.display_width(line), cols, (view, cols, line))
+                text = "\n".join(lines)
+                self.assertIn("auth-refactor", text)
+                # The drawer shows from 150 columns, and the grid has whole cards from 76.
+                self.assertEqual("PULL REQUEST" in text, cols >= 150, (view, cols))
+                if view == "grid":
+                    self.assertEqual(state.fleet_cols, {56: 1, 100: 2, 200: 3}[cols])
+
+    def test_fleet_tab_scrolls_to_the_selected_card_in_a_short_frame(self):
+        state = fleet_deck.DeckState(fleet_snapshot(), initial_tab="fleet")
+        fleet_deck.render_lines(state, 56, 14, ansi=False)
+        for _ in range(4):
+            state.handle_key("j")
+        text = "\n".join(fleet_deck.render_lines(state, 56, 14, ansi=False))
+        self.assertIn("docs-quickstart", text)
+        self.assertNotIn("auth-refactor", text)
+
+    def test_fleet_keys_answer_in_place_and_name_the_pane(self):
+        state = fleet_deck.DeckState(fleet_snapshot(), initial_tab="fleet")
+        self.assertTrue(state.handle_key("a"))
+        self.assertEqual(state.result_action["action"], "allow_request")
+        self.assertEqual(state.result_action["handle"], 7)
+        self.assertTrue(state.result_action["reopen"])
+        self.assertEqual(
+            state.result_action["resume"],
+            {"tab": "fleet", "view": "grid", "chip": "all", "filter": "", "key": ["agent", "14"]},
+        )
+
+        state = fleet_deck.DeckState(fleet_snapshot(), initial_tab="fleet")
+        self.assertTrue(state.handle_key("d"))
+        self.assertEqual(state.result_action["action"], "deny_request")
+
+        # A question has no answer key: the pane answers it.
+        state = fleet_deck.DeckState(fleet_snapshot(), initial_tab="fleet")
+        state.handle_key("l")
+        self.assertFalse(state.handle_key("a"))
+        self.assertIsNone(state.result_action)
+        self.assertTrue(state.handle_key("\r"))
+        self.assertEqual(state.result_action, {"action": "focus_pane", "pane_id": 33})
+
+        state = fleet_deck.DeckState(fleet_snapshot(), initial_tab="fleet")
+        self.assertTrue(state.handle_key("v"))
+        self.assertEqual(state.result_action, {"action": "open_diff", "pane_id": 14, "file": ""})
+
+        state = fleet_deck.DeckState(fleet_snapshot(), initial_tab="fleet")
+        state.cursor["fleet"] = 3
+        self.assertTrue(state.handle_key("\r"))
+        self.assertEqual(state.result_action, {"action": "attach_mux", "session": "bg-worker"})
+
+    def test_agent_with_a_request_needs_the_user_before_its_pane_reports_blocked(self):
+        snap = fleet_snapshot()
+        snap["agents"][1]["state"] = "working"
+        state = fleet_deck.DeckState(snap, initial_tab="fleet")
+        self.assertEqual(state.fleet_items()[0]["state"], "blocked")
+        self.assertEqual(state.fleet_counts()["needs"], 2)
+        self.assertIn(" input ", "\n".join(fleet_deck.render_lines(state, 100, 30, ansi=False)))
+
+    def test_fleet_keys_move_filter_and_change_the_view(self):
+        state = fleet_deck.DeckState(fleet_snapshot(), initial_tab="fleet")
+        fleet_deck.render_lines(state, 200, 40, ansi=False)
+        state.handle_key("j")
+        self.assertEqual(state.cursor["fleet"], 3)
+        state.handle_key("n")
+        self.assertEqual(state.cursor["fleet"], 0)
+        state.handle_key("n")
+        self.assertEqual(state.cursor["fleet"], 1)
+        state.handle_key("t")
+        self.assertEqual(state.view, "table")
+        state.handle_key("c")
+        self.assertEqual(state.chip, "needs")
+        self.assertEqual([it["id"] for it in state.fleet_items()], ["14", "33"])
+        state.handle_key("1")
+        self.assertEqual(state.tab, "tasks")
+        state.handle_key("0")
+        self.assertEqual(state.tab, "fleet")
+
+    def test_fleet_pointer_selects_filters_and_opens(self):
+        state = fleet_deck.DeckState(fleet_snapshot(), initial_tab="fleet")
+        fleet_deck.render_lines(state, 200, 40, ansi=False)
+        item_hits = {target[1]: (row, first) for row, first, _, target in state.hits if target[0] == "item"}
+        row, col = item_hits[2]
+        self.assertFalse(state.handle_key(f"MOUSE:0:{col + 2}:{row}"))
+        self.assertEqual(state.cursor["fleet"], 2)
+        # A press on the selected card goes to its pane.
+        fleet_deck.render_lines(state, 200, 40, ansi=False)
+        self.assertTrue(state.handle_key(f"MOUSE:0:{col + 2}:{row}"))
+        self.assertEqual(state.result_action, {"action": "focus_pane", "pane_id": 21})
+
+        state = fleet_deck.DeckState(fleet_snapshot(), initial_tab="fleet")
+        fleet_deck.render_lines(state, 200, 40, ansi=False)
+        chip_row, chip_col = next((row, first) for row, first, _, target in state.hits if target == ("chip", "done"))
+        state.handle_key(f"MOUSE:0:{chip_col}:{chip_row}")
+        self.assertEqual(state.chip, "done")
+        tab_col = next(first for _, first, _, target in state.hits if target == ("tab", "needs"))
+        state.handle_key(f"MOUSE:0:{tab_col}:0")
+        self.assertEqual(state.tab, "needs")
+
+    def test_resume_restores_the_view_after_an_answer(self):
+        resume = {"tab": "fleet", "view": "table", "chip": "needs", "filter": "", "key": ["agent", "33"]}
+        state = fleet_deck.DeckState(fleet_snapshot(), initial_tab="tasks", resume=resume)
+        self.assertEqual((state.tab, state.view, state.chip), ("fleet", "table", "needs"))
+        self.assertEqual(state.clamp_cursor()["id"], "33")
+        # A resume of another shape changes nothing.
+        state = fleet_deck.DeckState(fleet_snapshot(), initial_tab="fleet", resume={"tab": 3, "view": "x", "key": "bad"})
+        self.assertEqual((state.tab, state.view, state.chip), ("fleet", "grid", "all"))
+
+    def test_live_snapshot_replaces_the_agents_and_keeps_the_cursor(self):
+        fresh = fleet_snapshot()
+        fresh["agents"] = [a for a in fresh["agents"] if a["pane_id"] != 14]
+        cmd = [sys.executable, "-I", "-c", "import sys; sys.stdout.write(sys.argv[1])", json.dumps(fresh)]
+        state = fleet_deck.DeckState(fleet_snapshot(), initial_tab="fleet", snapshot_cmd=cmd)
+        state.handle_key("l")
+        state.handle_key("l")
+        self.assertEqual(state.clamp_cursor()["id"], "21")
+        self.assertTrue(state.refresh_snapshot())
+        self.assertEqual(state.fleet_counts()["needs"], 1)
+        self.assertEqual(state.clamp_cursor()["id"], "21")
+        self.assertFalse(state.refresh_snapshot())
+        # A command that fails leaves the snapshot as it is.
+        state.snapshot_cmd = [sys.executable, "-I", "-c", "raise SystemExit(2)"]
+        self.assertFalse(state.refresh_snapshot())
+        self.assertEqual(state.fleet_counts()["all"], 4)
+
+    def test_theme_roles_replace_the_default_colors(self):
+        names = ("FG_ACCENT", "BG_MAIN", "FG_AMBER", "FG_TEXT")
+        saved = {name: getattr(fleet_deck, name) for name in names}
+        try:
+            fleet_deck.apply_theme(
+                {
+                    "roles": {"accent": "#102030", "sidebar_bg": "#0a0b0c", "text": "not-a-color"},
+                    "states": {"blocked": {"text": "#ffaa00"}, "error": "bad"},
+                }
+            )
+            self.assertEqual(fleet_deck.FG_ACCENT, "\x1b[38;2;16;32;48m")
+            self.assertEqual(fleet_deck.BG_MAIN, "\x1b[48;2;10;11;12m")
+            self.assertEqual(fleet_deck.FG_AMBER, "\x1b[38;2;255;170;0m")
+            self.assertEqual(fleet_deck.FG_TEXT, saved["FG_TEXT"])
+            fleet_deck.apply_theme("bad")
+        finally:
+            for name, value in saved.items():
+                setattr(fleet_deck, name, value)
+
+    def test_malformed_agents_do_not_crash_or_overflow(self):
+        bad = {
+            "agents": [
+                "bad",
+                {"pane_id": "x", "state": "unknown", "name": "A" * 300, "context": float("nan"), "progress": "9/0"},
+                {
+                    "pane_id": 2,
+                    "state": "blocked",
+                    "subagents": ["bad", {"state": "working"}],
+                    "git": "bad",
+                    "pr_info": {"number": "nan", "checks": "bad"},
+                    "request": {"kind": "permission", "handle": None, "text": "B" * 900},
+                },
+                {"pane_id": 3, "state": "blocked", "request": {"kind": "question", "questions": ["bad", {"options": "bad"}]}},
+            ],
+            "mux_sessions": [{"name": "s" * 200, "panes": "bad"}],
+            "panel": {"tasks": [{"id": "T-1", "state": "open", "request": "C" * 300}]},
+        }
+        for view in ("grid", "table"):
+            for cols in (40, 56, 160):
+                state = fleet_deck.DeckState(bad, initial_tab="fleet", view=view)
+                for _ in range(6):
+                    lines = fleet_deck.render_lines(state, cols, 16, ansi=False)
+                    self.assertEqual(len(lines), 16)
+                    for line in lines:
+                        self.assertEqual(fleet_deck.display_width(line), cols, (view, cols, line))
+                    state.handle_key("a")
+                    state.handle_key("j")
+                self.assertIsNone(state.result_action)
+
+    def test_dump_fleet_tab_cli_runs_cleanly(self):
+        env = isolated_env({"AFTERGLOW_DECK_SNAPSHOT": json.dumps(fleet_snapshot())})
+        for view, cols in (("grid", "56"), ("table", "200")):
+            proc = subprocess.run(
+                [sys.executable, "-I", str(TOOLS_DIR / "fleet_deck.py"), "--dump-tab", "fleet", "--view", view, "--cols", cols, "--rows", "30"],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=30,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("auth-refactor", proc.stdout)
+            self.assertIn("Needs you 2", proc.stdout)
 
 
 class InstallHooksTest(unittest.TestCase):

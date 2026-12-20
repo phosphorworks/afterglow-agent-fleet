@@ -15,6 +15,11 @@ local M = {}
 local MaxLaunchPerDispatch = 3
 local WatchDebounceSeconds = 2
 local MaxSnapshotBytes = 58000
+-- The agents of one snapshot, and the files, checks and subagents of one agent.
+local MaxAgents = 64
+local MaxAgentRows = 8
+-- An answer in the dashboard shows the dashboard again. This many answers of one run do.
+local MaxReopens = 64
 
 export type PendingWorker = {
     task_id: string,
@@ -43,6 +48,8 @@ export type DeckState = {
     tab_first: { [number]: number },
     sidebar_width: { [number]: number },
     pending_workers: { [string]: PendingWorker },
+    -- The panes that show the Fleet Deck now, with the number of its overlays on each.
+    open_panes: { [number]: number },
 }
 
 function M.new(): DeckState
@@ -63,6 +70,7 @@ function M.new(): DeckState
         tab_first = {},
         sidebar_width = {},
         pending_workers = {},
+        open_panes = {},
     }
 end
 
@@ -611,18 +619,130 @@ local function compactPanel(panel: any): any
     }
 end
 
--- Opens the 88%x84% interactive Fleet Deck Mission Control overlay and executes
--- any returned host action.
-function M.run(ctx: any, out: { any }, pane: any, terminal: any, initialTab: string?): string?
+-- The time that a request still waits for the user, as "M:SS", or "" when it has no time left.
+local function timeLeft(req: reqMod.Request, now: number): string
+    local left = math.floor(req.deadline - now)
+    if left <= 0 then
+        return ""
+    end
+    return string.format("%d:%02d", left // 60, left % 60)
+end
+
+-- One agent of the snapshot: what the fleet knows of the pane, its Git and pull
+-- request state, and its first request that waits for the user.
+local function agentEntry(ctx: any, pane: any, meta: st.PaneMeta?, terminal: any, req: reqMod.Request?): any
+    local now: number = ctx.tick()
+    local entry: { [string]: any } = {
+        pane_id = pane.id,
+        name = st.paneLabel(pane, meta, terminal),
+        state = st.paneState(pane, meta),
+        step = meta and meta.step or "",
+        text = st.effectiveDetail(meta),
+        progress = meta and meta.progress or "",
+        context = meta and meta.context or -1,
+        pr = meta and meta.pr or "",
+        port = meta and (meta.port ~= "" and meta.port or meta.detected_port) or "",
+        age = meta and st.formatAge(now - meta.since) or "",
+        unread = meta ~= nil and meta.unread == true,
+        host = type(pane.context) == "string" and pane.context or "",
+    }
+    local subs = {}
+    for _, sub in ipairs(st.visibleSubagents(meta)) do
+        if #subs >= MaxAgentRows then
+            break
+        end
+        table.insert(subs, { name = sub.name, state = sub.state, text = sub.text })
+    end
+    entry.subagents = subs
+
+    local g = pane.cwd and ctx.gitCache[pane.cwd] or nil
+    if g and g.is_repo then
+        local files = {}
+        for _, f in ipairs(g.files or {}) do
+            if #files >= MaxAgentRows then
+                break
+            end
+            table.insert(files, { status = f.status, path = f.path, ins = f.ins, dels = f.dels })
+        end
+        entry.git = {
+            repo = g.repo_name,
+            branch = g.label,
+            ins = g.ins,
+            dels = g.dels,
+            file_count = #(g.files or {}),
+            files = files,
+        }
+    end
+    local pr = ctx.lookupPr(g)
+    if pr and pr.status == "ok" and pr.number then
+        local checks = {}
+        for _, check in ipairs(pr.checks or {}) do
+            if #checks >= MaxAgentRows then
+                break
+            end
+            table.insert(checks, { bucket = check.bucket, name = check.name })
+        end
+        entry.pr_info = {
+            number = pr.number,
+            state = pr.state,
+            draft = pr.draft,
+            review = pr.review,
+            pass = pr.pass,
+            fail = pr.fail,
+            pending = pr.pending,
+            checks = checks,
+        }
+    end
+    if req then
+        local questions = {}
+        for _, q in ipairs(req.questions or {}) do
+            local options = {}
+            for _, opt in ipairs(q.options or {}) do
+                table.insert(options, opt.label)
+            end
+            table.insert(questions, { question = q.question, options = options })
+        end
+        entry.request = {
+            handle = req.handle,
+            kind = req.kind,
+            tool = req.tool or "",
+            text = req.text or "",
+            left = timeLeft(req, now),
+            questions = questions,
+        }
+    end
+    return entry
+end
+
+-- The agents of the snapshot: each pane that has an agent name, a state other
+-- than idle, a subagent or a request. The Fleet tab sorts them.
+local function agentsSnapshot(ctx: any, terminal: any, openReqs: { reqMod.Request }): { any }
+    local firstReq: { [number]: reqMod.Request } = {}
+    for _, req in ipairs(openReqs) do
+        firstReq[req.pane_id] = firstReq[req.pane_id] or req
+    end
+    local agents = {}
+    for _, p in ipairs(terminal.panes or {}) do
+        if #agents >= MaxAgents then
+            break
+        end
+        local meta: st.PaneMeta? = ctx.panesMeta[p.id]
+        local shows = firstReq[p.id] ~= nil
+            or st.paneState(p, meta) ~= "idle"
+            or (meta ~= nil and (meta.agent ~= "" or #meta.subagent_order > 0))
+        if shows then
+            table.insert(agents, agentEntry(ctx, p, meta, terminal, firstReq[p.id]))
+        end
+    end
+    return agents
+end
+
+-- What the Fleet Deck shows, for the pane that it opens on: the agents, what
+-- waits for the user, the Git state of the pane, the panel, the mux sessions
+-- and the colors of the window.
+local function buildSnapshot(ctx: any, pane: any, terminal: any): { [string]: any }
     local ds: DeckState = ctx.ds
     local config = ctx.config
-    local scriptPath = ctx.script_path
-    if not scriptPath or scriptPath == "" then
-        local msg = "Fleet Deck asset is not configured"
-        ctx.add(out, afterglow.notify("Agent Fleet", msg, pane))
-        return msg
-    end
-
     local openReqs = reqMod.open(ctx.requests)
     local needsSnap = {}
     for _, req in ipairs(openReqs) do
@@ -683,10 +803,13 @@ function M.run(ctx: any, out: { any }, pane: any, terminal: any, initialTab: str
             working = s.working,
             blocked = s.blocked,
             done = s.done,
+            error = s.error,
+            attention_text = s.attention_text,
         })
     end
 
-    local snapObj = {
+    return {
+        agents = agentsSnapshot(ctx, terminal, openReqs),
         panel = compactPanel(ds.panel_data),
         needs = needsSnap,
         git = gitSnap or {},
@@ -694,49 +817,117 @@ function M.run(ctx: any, out: { any }, pane: any, terminal: any, initialTab: str
         mux_sessions = muxSnap,
         auto_spawn = ds.auto_spawn,
         auto_spawn_open = config.auto_spawn_open,
+        theme = ctx.theme(pane, terminal),
     }
+end
+
+-- The snapshot as JSON, for the `snapshot` command: the Fleet Deck reads it
+-- while it shows. Only a pane that shows the Fleet Deck gets it, because it
+-- holds the calls that wait for the user.
+function M.snapshotJson(ctx: any, pane: any, terminal: any): string?
+    local ds: DeckState = ctx.ds
+    if (ds.open_panes[pane.id] or 0) <= 0 then
+        return nil
+    end
+    return json.encode(buildSnapshot(ctx, pane, terminal))
+end
+
+-- The view of the dashboard that an answer left, to show it again: only the
+-- fields that fleet_deck.py reads, each a short text.
+local function cleanResume(raw: any): { [string]: any }?
+    if type(raw) ~= "table" then
+        return nil
+    end
+    local resume: { [string]: any } = {}
+    for _, key in ipairs({ "tab", "view", "chip", "filter" }) do
+        if type(raw[key]) == "string" and #raw[key] <= 64 then
+            resume[key] = raw[key]
+        end
+    end
+    local key = raw.key
+    if type(key) == "table" and type(key[1]) == "string" and type(key[2]) == "string" and #key[1] <= 16 and #key[2] <= 128 then
+        resume.key = { key[1], key[2] }
+    end
+    return resume
+end
+
+-- Opens the Fleet Deck overlay one time and executes the host action that it
+-- returns. Returns the problem, if any. Returns the view to show again when
+-- the action was an answer in the dashboard, and the terminal after the overlay.
+local function runOnce(ctx: any, out: { any }, pane: any, terminal: any, initialTab: string?, resume: any?): (string?, any?, any)
+    local ds: DeckState = ctx.ds
+    local config = ctx.config
+    local scriptPath = ctx.script_path
+
+    local snapObj = buildSnapshot(ctx, pane, terminal)
     local snapJson = json.encode(snapObj)
     if #snapJson > MaxSnapshotBytes then
         -- Stay under OverlaySpec's 64 KiB env limit; fleet_deck.py fetches fresh panel via --panel-cmd.
         snapObj.panel = {}
         snapJson = json.encode(snapObj)
     end
+    if #snapJson > MaxSnapshotBytes then
+        -- The first read of the live snapshot gives the agents.
+        snapObj.agents = {}
+        snapJson = json.encode(snapObj)
+    end
 
-    local argv = { "python3", "-I", scriptPath, "--tab", initialTab or "tasks" }
+    local argv = { "python3", "-I", scriptPath, "--tab", initialTab or "tasks", "--view", config.dashboard_view }
     local panelArgv = extMod.argv(config.panel_command)
     if panelArgv then
         table.insert(argv, "--panel-cmd")
         table.insert(argv, json.encode(panelArgv))
     end
+    if config.dashboard_refresh_seconds > 0 then
+        -- The overlay has the socket and the pane ID of its pane, so `aglow run` in it reaches this script.
+        table.insert(argv, "--snapshot-cmd")
+        table.insert(argv, json.encode({ "aglow", "run", "agent-fleet", "snapshot" }))
+        table.insert(argv, "--refresh")
+        table.insert(argv, tostring(config.dashboard_refresh_seconds))
+    end
 
-    local overlay = afterglow.overlay(pane, argv, {
-        width = "88%",
-        height = "84%",
+    local env: { [string]: string } = { AFTERGLOW_DECK_SNAPSHOT = snapJson }
+    if resume then
+        env.AFTERGLOW_DECK_RESUME = json.encode(resume)
+    end
+    local spec: { [string]: any } = {
         border = true,
         capture = "file",
         title = "Fleet Deck",
-        footer = "1-5 Tabs · / Filter · Enter Action · r Refresh · q Close",
-        env = { AFTERGLOW_DECK_SNAPSHOT = snapJson },
-    })
+        footer = "0-5 Tabs · / Filter · Enter Action · r Refresh · q Close",
+        env = env,
+    }
+    if config.dashboard_size ~= "pane" then
+        spec.width = "88%"
+        spec.height = "84%"
+    end
+    local overlay = afterglow.overlay(pane, argv, spec)
+    ds.open_panes[pane.id] = (ds.open_panes[pane.id] or 0) + 1
     local data, err, fresh = ctx.awaitFresh(overlay, terminal)
+    ds.open_panes[pane.id] = if (ds.open_panes[pane.id] or 0) > 1 then ds.open_panes[pane.id] - 1 else nil
     local livePane = (pane and afterglow.panes(fresh, "pane", pane.id)[1])
         or (fresh.active_pane and fresh.active_pane ~= 0 and afterglow.panes(fresh, "pane", fresh.active_pane)[1])
         or pane
     if err and err.code ~= "canceled" then
         ctx.add(out, afterglow.notify("Agent Fleet", "Fleet Deck failed: " .. (err.message or err.code or "error"), livePane))
         ctx.refresh(out, fresh)
-        return err.message or "Fleet Deck failed"
+        return err.message or "Fleet Deck failed", nil, fresh
     end
 
     local rawOut = data and type(data.stdout) == "string" and data.stdout or ""
     if rawOut == "" then
         ctx.refresh(out, fresh)
-        return nil
+        return nil, nil, fresh
     end
     local act = json.decode(rawOut)
     if type(act) ~= "table" or type(act.action) ~= "string" then
         ctx.refresh(out, fresh)
-        return nil
+        return nil, nil, fresh
+    end
+    -- The Fleet tab names the pane of its agent. The other tabs act on the pane of the overlay.
+    local actPane = livePane
+    if act.action ~= "focus_pane" and tonumber(act.pane_id) then
+        actPane = afterglow.panes(fresh, "pane", tonumber(act.pane_id))[1] or livePane
     end
 
     local providerBin = (type(config.panel_command) == "table" and type(config.panel_command[1]) == "string" and config.panel_command[1])
@@ -753,13 +944,13 @@ function M.run(ctx: any, out: { any }, pane: any, terminal: any, initialTab: str
         if target then
             ctx.add(out, afterglow.focus(target))
         end
-    elseif act.action == "open_diff" and livePane then
+    elseif act.action == "open_diff" and actPane then
         local fileArg = type(act.file) == "string" and act.file ~= "" and act.file or nil
-        ctx.runDiff(out, livePane, fresh, nil, fileArg)
-    elseif act.action == "open_pr" and livePane and livePane.cwd then
-        local gNow = ctx.gitCache[livePane.cwd]
-        local cwd = (gNow and gNow.wt_root ~= "" and gNow.wt_root) or livePane.cwd
-        ctx.runOpenOrCreatePr(out, livePane, cwd, ctx.lookupPr(gNow))
+        ctx.runDiff(out, actPane, fresh, nil, fileArg)
+    elseif act.action == "open_pr" and actPane and actPane.cwd then
+        local gNow = ctx.gitCache[actPane.cwd]
+        local cwd = (gNow and gNow.wt_root ~= "" and gNow.wt_root) or actPane.cwd
+        ctx.runOpenOrCreatePr(out, actPane, cwd, ctx.lookupPr(gNow))
     elseif act.action == "attach_mux" and type(act.session) == "string" and act.session ~= "" then
         ctx.add(out, afterglow.mux_attach(act.session))
     elseif act.action == "toggle_auto_spawn" then
@@ -825,6 +1016,12 @@ function M.run(ctx: any, out: { any }, pane: any, terminal: any, initialTab: str
                 break
             end
         end
+        -- An answer in the Fleet tab: the dashboard shows again, with the next request. The
+        -- answer queued no effect, so nothing waits for the end of this run.
+        local resumeNext = act.reopen == true and cleanResume(act.resume) or nil
+        if resumeNext and livePane then
+            return nil, resumeNext, fresh
+        end
     elseif act.action == "exec_need" then
         -- Route external need actions strictly through live needGeneration and validated action argv.
         local liveRows, liveGen = ctx.needState()
@@ -843,6 +1040,34 @@ function M.run(ctx: any, out: { any }, pane: any, terminal: any, initialTab: str
     end
 
     ctx.refresh(out, fresh)
+    return nil, nil, fresh
+end
+
+-- Opens the interactive Fleet Deck overlay on @p initialTab and executes the
+-- host action that it returns. After an answer in the dashboard, the overlay
+-- opens again on the view that the answer left.
+function M.run(ctx: any, out: { any }, pane: any, terminal: any, initialTab: string?): string?
+    local scriptPath = ctx.script_path
+    if not scriptPath or scriptPath == "" then
+        local msg = "Fleet Deck asset is not configured"
+        ctx.add(out, afterglow.notify("Agent Fleet", msg, pane))
+        return msg
+    end
+    local target = pane
+    local resume: any? = nil
+    for _ = 1, MaxReopens do
+        local problem, again, fresh = runOnce(ctx, out, target, terminal, initialTab, resume)
+        if not again then
+            return problem
+        end
+        resume = again
+        terminal = fresh
+        target = afterglow.panes(fresh, "pane", target.id)[1]
+        if not target then
+            return nil
+        end
+    end
+    ctx.refresh(out, terminal)
     return nil
 end
 
