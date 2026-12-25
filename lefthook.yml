@@ -6,6 +6,6 @@
 # `lefthook install` sets them up, and workspace/tools/setup runs it.
 remotes:
   - git_url: https://github.com/phosphorworks/workspace
-    ref: v12
+    ref: v13
     configs:
       - lefthook/common.yml
