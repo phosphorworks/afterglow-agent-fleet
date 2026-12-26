@@ -33,7 +33,7 @@ Fleet Deck overlay, interactive diff review, task auto-spawning and agent hook w
 | `tools/` | Python helper scripts (`git_probe.py`, `gh_probe.py`, `liveness.py`, `diff_review.py`, `fleet_deck.py`) |
 | `hooks/` | Agent hook scripts and `install-hooks.sh` wrapper installer for `~/.local/bin` |
 | `shaders/` | Bundled `rim` and `overview` GLSL shader packs |
-| `tests/` | Python unit/contract tests (`test_tools.py`, `test_fleet_deck.py`, `test_liveness.py`) and nested KWin `hide_tab_smoke.py` |
+| `tests/` | Python unit/contract tests (`test_tools.py`, `test_fleet_deck.py`, `test_liveness.py`, `test_worker_leases.py`) and nested KWin `hide_tab_smoke.py` |
 
 ## Build and test
 

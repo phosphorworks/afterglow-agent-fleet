@@ -164,6 +164,11 @@ Set options under `Scripts.config.agent-fleet` in Afterglow's `config.json` or a
 SQLite in WAL mode writes to `<db>-wal` rather than the main database file until a checkpoint. Point `dispatch_watch`
 at the `-wal` file or a dedicated trigger file, or rely on `dispatch_refresh_seconds` polling.
 
+When `dispatch_command` runs `fleet dispatch-ready`, the package appends `--live-panes` from the live panes unless
+`dispatch_command` already passes `--live-panes`. It forwards `--db` from `dispatch_command` to `tasks worker` updates.
+Failed spawns release their lease with `tasks worker <task-id> --release`, and closed worker panes report
+`--pane <pane-id> --state exited`.
+
 ## Testing
 
 Run the Python unit, hook, diff-review and Fleet Deck test suites:

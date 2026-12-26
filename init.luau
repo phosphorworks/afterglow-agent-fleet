@@ -375,6 +375,15 @@ local function addBackground(out: { any }, effect: any, reserve: number?): boole
     return true
 end
 
+-- Budget-aware adder for worker lease/state `exec` ops (uses full EffectBudget
+-- with zero background reserve, without bypassing the per-window cap).
+local function addWorker(out: { any }, effect: any): boolean
+    if #out >= Lim.MaxEffectsPerCall or not hasRoom(effect.kind, 0) then
+        return false
+    end
+    return add(out, effect)
+end
+
 local function awaitFresh(effect: any, terminal: any): (any?, any?, any)
     spend(effect)
     local data, err, res = afterglow.await(effect)
@@ -1604,8 +1613,9 @@ local function deckContext(): { [string]: any }
             table.insert(outArgv, text)
             return outArgv
         end,
-        triggerDispatch = function(o: { any })
-            deckMod.maybeRunDispatch(ds, config, Async.jobs, tick, jobRunning, addBackground, o, true, true)
+        triggerDispatch = function(o: { any }, fresh: any?)
+            deckMod.flushWorkerOps(ds, addWorker, o)
+            deckMod.maybeRunDispatch(ds, config, Async.jobs, tick, jobRunning, addBackground, o, true, true, fresh)
         end,
         refresh = function(o: { any }, fresh: any)
             deckMod.maybeRunPanel(ds, config, Async.jobs, tick, jobRunning, addBackground, o, true)
@@ -1953,7 +1963,7 @@ function script.on_load(ev)
     deckMod.syncConfig(ds, config, Async.jobs, add, out)
     deckMod.maybeRunPanel(ds, config, Async.jobs, tick, jobRunning, addBackground, out, true)
     deckMod.syncWatch(ds, config, packageHome, add, addBackground, out, tick, true)
-    deckMod.maybeRunDispatch(ds, config, Async.jobs, tick, jobRunning, addBackground, out, false)
+    deckMod.maybeRunDispatch(ds, config, Async.jobs, tick, jobRunning, addBackground, out, false, false, ev.terminal)
     return out
 end
 
@@ -2035,7 +2045,7 @@ function script.on_config_changed(ev)
     deckMod.syncConfig(ds, config, Async.jobs, add, out)
     deckMod.maybeRunPanel(ds, config, Async.jobs, tick, jobRunning, addBackground, out, true)
     deckMod.syncWatch(ds, config, packageHome, add, addBackground, out, tick, true)
-    deckMod.maybeRunDispatch(ds, config, Async.jobs, tick, jobRunning, addBackground, out, false)
+    deckMod.maybeRunDispatch(ds, config, Async.jobs, tick, jobRunning, addBackground, out, false, false, ev.terminal)
     flush(out, ev.terminal)
     if overviewState.active then
         local anchor = overviewMod.anchor(overviewState, ev.terminal)
@@ -2098,10 +2108,15 @@ end
 
 function script.on_pane_closed(ev)
     local id = ev.pane.id
+    local out = {}
     -- The runs of its requests end with no answer: the agent asks in its terminal.
     reqMod.dropPane(requests, id, "the pane closed", tick)
     requests.ended[id] = nil
-    deckMod.paneClosed(ds, id)
+    local meta = panesMeta[id]
+    if meta and meta.vars and type(meta.vars.agent_x_task) == "string" and meta.vars.agent_x_task ~= "" then
+        deckMod.trackWorkerPane(ds, id)
+    end
+    deckMod.paneClosed(ds, id, config, addWorker, out)
     panesMeta[id] = nil
     State.lastSignal[id] = nil
     Async.jobs["subscan:" .. tostring(id)] = nil
@@ -2114,7 +2129,6 @@ function script.on_pane_closed(ev)
     if ev.pane and ev.pane.window then
         ds.tab_scroll[ev.pane.window] = nil
     end
-    local out = {}
     if triage.current_pane == id then
         triage.current_pane = nil
     end
@@ -2156,8 +2170,12 @@ function script.on_file_changed(ev)
             return nil
         end
         local out = {}
-        if deckMod.onWatchChanged(ds, config, Async.jobs, tick, jobRunning, addBackground, out) then
+        deckMod.flushWorkerOps(ds, addWorker, out)
+        if deckMod.onWatchChanged(ds, config, Async.jobs, tick, jobRunning, addBackground, out, ev.terminal) then
             maybeRunSources(out, true)
+            return redraw(out, ev.terminal)
+        end
+        if #out > 0 then
             return redraw(out, ev.terminal)
         end
     end
@@ -2294,6 +2312,10 @@ function script.on_user_var(ev)
         entry.context = st.contextPercent(value)
     elseif ev.name == "agent_task" then
         entry.text = value
+    elseif ev.name == "agent_x_task" then
+        if value ~= "" then
+            deckMod.trackWorkerPane(ds, ev.pane.id)
+        end
     elseif ev.name == "agent_state" then
         local state = st.validState(value)
         if not state then
@@ -2385,6 +2407,8 @@ function script.on_timer(ev)
             end
         end
         flush(out, ev.terminal)
+        local flushedWorkerOps = deckMod.flushWorkerOps(ds, addWorker, out)
+        deckMod.tickWorkerPanes(ds, ev.terminal, config, addWorker, out)
         maybeStartGit(out, ev.terminal)
         maybeStartGh(out, ev.terminal)
         maybePollPorts(out)
@@ -2394,7 +2418,9 @@ function script.on_timer(ev)
         maybeRunSources(out, false)
         deckMod.syncWatch(ds, config, packageHome, add, addBackground, out, tick, false)
         deckMod.maybeRunPanel(ds, config, Async.jobs, tick, jobRunning, addBackground, out, false)
-        deckMod.maybeRunDispatch(ds, config, Async.jobs, tick, jobRunning, addBackground, out, false)
+        if flushedWorkerOps == 0 and not deckMod.hasBusyWorkerOps(ds) then
+            deckMod.maybeRunDispatch(ds, config, Async.jobs, tick, jobRunning, addBackground, out, false, false, ev.terminal)
+        end
         if State.dirty then
             armDraw(out)
         end
@@ -2567,7 +2593,7 @@ function script.on_result(ev)
         end
         Async.jobs.panel = nil
         if ev.ok and ev.data then
-            deckMod.handlePanelOutput(ds, ev.data.stdout)
+            deckMod.handlePanelOutput(ds, ev.data.stdout, ev.terminal)
         end
     elseif string.sub(id, 1, 13) == "dispatch-cmd:" then
         local serial = tonumber(string.sub(id, 14))
@@ -2578,23 +2604,31 @@ function script.on_result(ev)
         ds.dispatch_manual = false
         Async.jobs.dispatch = nil
         if not ds.auto_spawn and not wasManual then
-            return nil
+            if ev.ok and ev.data then
+                deckMod.releaseDispatchOutput(ds, ev.data.stdout, config, addWorker, out, "auto-spawn disabled")
+            end
+            return #out > 0 and out or nil
         end
-        if ev.ok and ev.data and deckMod.handleDispatchOutput(ds, config, muxSessions, add, addBackground, out, ev.terminal, ev.data.stdout) then
+        if ev.ok and ev.data and deckMod.handleDispatchOutput(ds, config, muxSessions, add, addWorker, out, ev.terminal, ev.data.stdout) then
             deckMod.maybeRunPanel(ds, config, Async.jobs, tick, jobRunning, addBackground, out, true)
             maybeRunSources(out, true)
         end
     elseif string.sub(id, 1, 13) == "worker-spawn:" then
-        if deckMod.handleWorkerSpawnResult(ds, config, panesMeta, tick, add, addBackground, out, ev, string.sub(id, 14)) then
+        if deckMod.handleWorkerSpawnResult(ds, config, panesMeta, tick, add, addWorker, out, ev, string.sub(id, 14)) then
             deckMod.maybeRunPanel(ds, config, Async.jobs, tick, jobRunning, addBackground, out, true)
             maybeRunSources(out, true)
         end
-    elseif id == "deck-act" or string.sub(id, 1, 11) == "worker-rec:" then
-        if id == "deck-act" and not ev.ok and ev.terminal.active_pane ~= 0 then
+    elseif id == "deck-act" then
+        if not ev.ok and ev.terminal.active_pane ~= 0 then
             add(out, afterglow.notify("Agent Fleet", "The action failed: " .. extMod.failure(ev), ev.terminal.active_pane))
         end
         deckMod.maybeRunPanel(ds, config, Async.jobs, tick, jobRunning, addBackground, out, true)
         maybeRunSources(out, true)
+    elseif string.sub(id, 1, 11) == "worker-rec:" then
+        if deckMod.handleWorkerOpResult(ds, ev) then
+            deckMod.maybeRunPanel(ds, config, Async.jobs, tick, jobRunning, addBackground, out, true)
+            maybeRunSources(out, true)
+        end
     elseif id == "state-save" then
         State.saveInFlightTick = nil
         if ev.ok and ev.data and type(ev.data.revision) == "number" then
@@ -4187,7 +4221,8 @@ function script.run_command(command, ev)
         if not extMod.argv(config.dispatch_command) then
             return fail(ev, "dispatch_command is not configured", 2)
         end
-        deckMod.maybeRunDispatch(ds, config, Async.jobs, tick, jobRunning, addBackground, out, true, true)
+        deckMod.flushWorkerOps(ds, addWorker, out)
+        deckMod.maybeRunDispatch(ds, config, Async.jobs, tick, jobRunning, addBackground, out, true, true, ev.terminal)
         add(out, afterglow.output(ev, "dispatched\n"))
         return redraw(out, ev.terminal, true)
     elseif command == "menu" then

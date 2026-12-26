@@ -16,6 +16,13 @@ local M = {}
 local MaxLaunchPerDispatch = 3
 local WatchDebounceSeconds = 2
 local MaxSnapshotBytes = 58000
+local MaxPendingWorkerOps = 32
+local MaxWorkerOpRetries = 2
+local MissingWorkerPaneTicks = 5
+local MaxPaneId = 4294967295
+-- The dispatcher binary comes from `config.dispatch_command`. Worker updates
+-- pass this existing `NOCTI_*` env contract flag so `init.luau` owns the refresh.
+local WorkerExecEnv = { NOCTI_FLEET_REFRESH = "0" }
 -- The agents of one snapshot, and the files, checks and subagents of one agent.
 local MaxAgents = 64
 local MaxAgentRows = 8
@@ -28,10 +35,18 @@ export type PendingWorker = {
     task_id: string,
     title: string,
     bot: string,
+    leased_bot: string?,
     account: string,
     umbrella: string,
     label: string,
     session: string?,
+}
+
+export type WorkerOp = {
+    id: string,
+    argv: { string },
+    env: { [string]: string }?,
+    retries: number,
 }
 
 -- A view of the Fleet Deck: the pane that shows it, or 0 while its tab opens,
@@ -62,6 +77,14 @@ export type DeckState = {
     tab_first: { [number]: number },
     sidebar_width: { [number]: number },
     pending_workers: { [string]: PendingWorker },
+    -- Live worker pane IDs tracked from spawn results, panel data, and pane vars.
+    worker_panes: { [number]: boolean },
+    -- Consecutive ticks a tracked worker pane was absent from `terminal.panes`.
+    worker_pane_missing: { [number]: number },
+    -- Deferred worker lease/state exec ops queued in strict FIFO order.
+    pending_worker_ops: { WorkerOp },
+    -- In-flight `worker-rec:*` ops keyed by request ID for bounded transient retries.
+    inflight_worker_ops: { [string]: WorkerOp },
     -- The views of the Fleet Deck that show now, by the token that each one got.
     views: { [string]: DeckView },
     -- The pane of the dashboard tab of each window.
@@ -88,6 +111,10 @@ function M.new(): DeckState
         tab_first = {},
         sidebar_width = {},
         pending_workers = {},
+        worker_panes = {},
+        worker_pane_missing = {},
+        pending_worker_ops = {},
+        inflight_worker_ops = {},
         views = {},
         dashboard_tab = {},
         token_serial = 0,
@@ -185,6 +212,14 @@ function M.pruneWindows(ds: DeckState, liveWin: { [number]: boolean }, livePane:
                 ds.views[token] = nil
             end
         end
+        -- Keep ds.worker_panes here because tab close flushes focus and
+        -- tab-switch before DeferredDelete delivers on_pane_closed. Only clear
+        -- missing ticks for panes confirmed live. tickWorkerPanes handles absent panes.
+        for pid in pairs(ds.worker_pane_missing) do
+            if livePane[pid] then
+                ds.worker_pane_missing[pid] = nil
+            end
+        end
     end
 end
 
@@ -201,6 +236,283 @@ local function validToken(s: any, maxLen: number): string?
         return nil
     end
     return s
+end
+
+local function validBotId(s: any): string?
+    if type(s) ~= "string" or s == "" or #s > 32 then
+        return nil
+    end
+    if not string.match(s, "^[a-z0-9][a-z0-9%-]*$") then
+        return nil
+    end
+    return s
+end
+
+local function positiveInt(v: any): number?
+    local n = tonumber(v)
+    if not n or n ~= n or n == math.huge or n == -math.huge then
+        return nil
+    end
+    if n <= 0 or n > MaxPaneId or math.floor(n) ~= n then
+        return nil
+    end
+    return n
+end
+
+-- Derives the generic dispatcher binary and optional `--db FILE` value from
+-- `config.dispatch_command`. Keeps the package standalone while passing the
+-- existing `NOCTI_*` worker contract environment variables.
+local function dispatchWorkerTarget(config: { [string]: any }): (string?, string?)
+    local argv = extMod.argv(config.dispatch_command)
+    if not argv then
+        return nil, nil
+    end
+    local dbPath: string? = nil
+    local i = 2
+    while i <= #argv do
+        local arg = argv[i]
+        if arg == "--" then
+            break
+        elseif arg == "--db" and i < #argv and argv[i + 1] ~= "" then
+            dbPath = argv[i + 1]
+            i += 2
+        elseif string.sub(arg, 1, 5) == "--db=" and #arg > 5 then
+            dbPath = string.sub(arg, 6)
+            i += 1
+        else
+            i += 1
+        end
+    end
+    return argv[1], dbPath
+end
+
+local function buildWorkerArgv(bin: string, dbPath: string?, tail: { string }): { string }?
+    local cmd: { string } = { bin, "tasks", "worker" }
+    for _, arg in ipairs(tail) do
+        table.insert(cmd, arg)
+    end
+    if dbPath then
+        table.insert(cmd, "--db")
+        table.insert(cmd, dbPath)
+    end
+    if #cmd > extMod.MaxArgs then
+        return nil
+    end
+    return cmd
+end
+
+local function makeWorkerExec(op: WorkerOp): any
+    return afterglow.exec(op.id, op.argv, {
+        timeout_ms = 3000,
+        max_bytes = 4096,
+        env = op.env,
+    })
+end
+
+local function queuePendingWorkerOp(ds: DeckState, op: WorkerOp)
+    for i, existing in ipairs(ds.pending_worker_ops) do
+        if existing.id == op.id then
+            ds.pending_worker_ops[i] = op
+            return
+        end
+    end
+    if #ds.pending_worker_ops >= MaxPendingWorkerOps then
+        table.remove(ds.pending_worker_ops, 1)
+    end
+    table.insert(ds.pending_worker_ops, op)
+end
+
+function M.hasBusyWorkerOps(ds: DeckState): boolean
+    return #ds.pending_worker_ops > 0 or next(ds.inflight_worker_ops) ~= nil
+end
+
+function M.flushWorkerOps(ds: DeckState, addWorker: ({ any }, any) -> boolean, out: { any }): number
+    local flushed = 0
+    while #ds.pending_worker_ops > 0 do
+        local op = ds.pending_worker_ops[1]
+        if ds.inflight_worker_ops[op.id] ~= nil then
+            break
+        end
+        if not addWorker(out, makeWorkerExec(op)) then
+            break
+        end
+        table.remove(ds.pending_worker_ops, 1)
+        ds.inflight_worker_ops[op.id] = op
+        flushed += 1
+    end
+    return flushed
+end
+
+local function enqueueWorkerOp(
+    ds: DeckState,
+    addWorker: ({ any }, any) -> boolean,
+    out: { any },
+    opId: string,
+    argv: { string }?
+): boolean
+    if not argv then
+        return false
+    end
+    local op: WorkerOp = { id = opId, argv = argv, env = WorkerExecEnv, retries = 0 }
+    if #ds.pending_worker_ops > 0 then
+        M.flushWorkerOps(ds, addWorker, out)
+    end
+    if #ds.pending_worker_ops > 0 or ds.inflight_worker_ops[opId] ~= nil then
+        queuePendingWorkerOp(ds, op)
+        return false
+    end
+    if addWorker(out, makeWorkerExec(op)) then
+        ds.inflight_worker_ops[opId] = op
+        return true
+    end
+    queuePendingWorkerOp(ds, op)
+    return false
+end
+
+-- Settles an in-flight `worker-rec:*` result. Requeues transient failures for
+-- the next tick up to `MaxWorkerOpRetries` and returns true only on success.
+function M.handleWorkerOpResult(ds: DeckState, ev: any): boolean
+    local id = (type(ev) == "table" and type(ev.request_id) == "string") and ev.request_id or ""
+    local op = ds.inflight_worker_ops[id]
+    ds.inflight_worker_ops[id] = nil
+    if type(ev) == "table" and ev.ok then
+        return true
+    end
+    if op then
+        local code = (type(ev) == "table" and type(ev.error) == "table" and type(ev.error.code) == "string")
+                and ev.error.code
+            or ""
+        local transient = code == "rate_limited" or code == "busy" or code == "timeout"
+        if transient and op.retries < MaxWorkerOpRetries then
+            local hasNewer = false
+            for _, existing in ipairs(ds.pending_worker_ops) do
+                if existing.id == op.id then
+                    hasNewer = true
+                    break
+                end
+            end
+            if not hasNewer then
+                queuePendingWorkerOp(ds, {
+                    id = op.id,
+                    argv = op.argv,
+                    env = op.env,
+                    retries = op.retries + 1,
+                })
+            end
+        end
+    end
+    return false
+end
+
+-- Emits an idempotent lease release for a task stuck in `spawning`, forwarding
+-- `--bot` when known and `--db` when configured on `dispatch_command`.
+local function releaseSpawnLease(
+    ds: DeckState,
+    config: { [string]: any },
+    addWorker: ({ any }, any) -> boolean,
+    out: { any },
+    taskId: string,
+    leasedBot: string?,
+    nextState: string,
+    reason: string
+): boolean
+    local dispatchBin, dbPath = dispatchWorkerTarget(config)
+    if not dispatchBin then
+        return false
+    end
+    local state = nextState == "failed" and "failed" or "pending"
+    local tail: { string } = { taskId, "--release" }
+    if leasedBot then
+        table.insert(tail, "--bot")
+        table.insert(tail, leasedBot)
+    end
+    table.insert(tail, "--state")
+    table.insert(tail, state)
+    table.insert(tail, "--reason")
+    table.insert(tail, st.cleanText(reason, 120))
+    local argv = buildWorkerArgv(dispatchBin, dbPath, tail)
+    if not argv then
+        return false
+    end
+    enqueueWorkerOp(ds, addWorker, out, "worker-rec:" .. taskId, argv)
+    return true
+end
+
+local FleetValuedOptions: { [string]: boolean } = {
+    ["--db"] = true,
+    ["--root"] = true,
+    ["--id"] = true,
+    ["--live-sessions"] = true,
+}
+
+-- Appends `--live-panes <csv>` when a `fleet dispatch-ready` command does not
+-- already pass `--live-panes` and the script holds a live pane snapshot.
+local function buildDispatchArgv(argv: { string }, terminal: any?): { string }
+    local execArgv = table.clone(argv)
+    if execArgv[2] ~= "fleet" then
+        return execArgv
+    end
+    local subcmd: string? = nil
+    local i = 3
+    while i <= #execArgv do
+        local arg = execArgv[i]
+        if arg == "--" then
+            return execArgv
+        elseif arg == "--live-panes" or string.sub(arg, 1, 13) == "--live-panes=" then
+            return execArgv
+        elseif FleetValuedOptions[arg] then
+            i += 2
+        elseif string.sub(arg, 1, 1) == "-" then
+            i += 1
+        else
+            if subcmd ~= nil then
+                return execArgv
+            end
+            subcmd = arg
+            i += 1
+        end
+    end
+    if subcmd ~= "dispatch-ready" then
+        return execArgv
+    end
+    if #execArgv + 2 > extMod.MaxArgs then
+        return execArgv
+    end
+    if type(terminal) ~= "table" or type(terminal.panes) ~= "table" then
+        return execArgv
+    end
+    local seen: { [number]: boolean } = {}
+    local ids: { number } = {}
+    for _, pane in ipairs(terminal.panes) do
+        local pid = type(pane) == "table" and positiveInt(pane.id) or nil
+        if pid and not seen[pid] then
+            seen[pid] = true
+            table.insert(ids, pid)
+        end
+    end
+    if #ids == 0 then
+        return execArgv
+    end
+    table.sort(ids)
+    local parts: { string } = {}
+    for _, pid in ipairs(ids) do
+        table.insert(parts, tostring(pid))
+    end
+    local csv = table.concat(parts, ",")
+    if #csv > extMod.MaxArgBytes then
+        return execArgv
+    end
+    table.insert(execArgv, "--live-panes")
+    table.insert(execArgv, csv)
+    return execArgv
+end
+
+function M.trackWorkerPane(ds: DeckState, paneId: any)
+    local validPaneId = positiveInt(paneId)
+    if validPaneId then
+        ds.worker_panes[validPaneId] = true
+        ds.worker_pane_missing[validPaneId] = nil
+    end
 end
 
 local function validDir(s: any): string?
@@ -347,13 +659,20 @@ function M.maybeRunDispatch(
     addBackground: ({ any }, any) -> boolean,
     out: { any },
     force: boolean?,
-    manual: boolean?
+    manual: boolean?,
+    terminal: any?
 )
     if not ds.auto_spawn and not manual then
         return
     end
     local argv = extMod.argv(config.dispatch_command)
     if not argv then
+        return
+    end
+    if M.hasBusyWorkerOps(ds) then
+        if force then
+            ds.last_dispatch_run = -999
+        end
         return
     end
     if jobRunning("dispatch") then
@@ -366,7 +685,8 @@ function M.maybeRunDispatch(
         return
     end
     local nextSerial = ds.dispatch_serial + 1
-    local effect = afterglow.exec("dispatch-cmd:" .. tostring(nextSerial), argv, { timeout_ms = extMod.TimeoutMs, max_bytes = extMod.MaxBytes })
+    local execArgv = buildDispatchArgv(argv, terminal)
+    local effect = afterglow.exec("dispatch-cmd:" .. tostring(nextSerial), execArgv, { timeout_ms = extMod.TimeoutMs, max_bytes = extMod.MaxBytes })
     if addBackground(out, effect) then
         ds.dispatch_serial = nextSerial
         ds.dispatch_cmd_key = argvKey(config.dispatch_command)
@@ -385,7 +705,8 @@ function M.onWatchChanged(
     tick: number,
     jobRunning: (string) -> boolean,
     addBackground: ({ any }, any) -> boolean,
-    out: { any }
+    out: { any },
+    terminal: any?
 ): boolean
     if tick - ds.last_watch_trigger < WatchDebounceSeconds then
         return false
@@ -393,7 +714,7 @@ function M.onWatchChanged(
     ds.last_watch_trigger = tick
     M.maybeRunPanel(ds, config, jobs, tick, jobRunning, addBackground, out, true)
     if ds.auto_spawn then
-        M.maybeRunDispatch(ds, config, jobs, tick, jobRunning, addBackground, out, true, false)
+        M.maybeRunDispatch(ds, config, jobs, tick, jobRunning, addBackground, out, true, false, terminal)
     end
     return true
 end
@@ -423,12 +744,13 @@ end
 
 -- Spawns a fresh worker tab (or detached mux session) for one leased task item
 -- returned by `dispatch_command` using non-blocking afterglow.request.
+-- Releases the SQLite `spawning` lease on every early-return failure path.
 local function spawnTaskWorker(
     ds: DeckState,
     config: { [string]: any },
     muxSessions: { st.MuxSession },
     add: ({ any }, any?) -> boolean,
-    addBackground: ({ any }, any) -> boolean,
+    addWorker: ({ any }, any) -> boolean,
     out: { any },
     terminal: any,
     item: any
@@ -440,19 +762,25 @@ local function spawnTaskWorker(
     if not taskId or ds.pending_workers[taskId] ~= nil then
         return false
     end
+    local leasedBot = validBotId(item.bot)
     local dir = validDir(item.directory)
     if not dir then
+        releaseSpawnLease(ds, config, addWorker, out, taskId, leasedBot, "failed", "invalid worker directory")
         return false
     end
+    local detached = config.auto_spawn_open == "detached"
     local anchor = nil
-    if terminal and terminal.active_pane and terminal.active_pane ~= 0 then
-        anchor = afterglow.panes(terminal, "pane", terminal.active_pane)[1]
-    end
-    if not anchor and terminal and terminal.panes then
-        anchor = terminal.panes[1]
-    end
-    if not anchor then
-        return false
+    if not detached then
+        if terminal and terminal.active_pane and terminal.active_pane ~= 0 then
+            anchor = afterglow.panes(terminal, "pane", terminal.active_pane)[1]
+        end
+        if not anchor and terminal and terminal.panes then
+            anchor = terminal.panes[1]
+        end
+        if not anchor then
+            releaseSpawnLease(ds, config, addWorker, out, taskId, leasedBot, "pending", "no anchor pane for worker tab")
+            return false
+        end
     end
 
     local harnesses = spawnMod.resolveHarnesses(config)
@@ -478,6 +806,8 @@ local function spawnTaskWorker(
         chosen = harnesses[1]
     end
     if not chosen or chosen.problem then
+        local reason = (chosen and chosen.problem) or "no runnable agent preset"
+        releaseSpawnLease(ds, config, addWorker, out, taskId, leasedBot, "failed", reason)
         return false
     end
 
@@ -516,31 +846,17 @@ local function spawnTaskWorker(
         task_id = taskId,
         title = reqText ~= "" and reqText or ("Task " .. taskId),
         bot = botName,
+        leased_bot = leasedBot,
         account = (type(item.account) == "string" and item.account ~= "") and item.account or botName,
         umbrella = type(item.umbrella) == "string" and item.umbrella or "",
         label = label,
         session = nil,
     }
 
-    local dispatchBin = (type(config.dispatch_command) == "table" and type(config.dispatch_command[1]) == "string")
-            and config.dispatch_command[1]
-        or nil
-
-    if config.auto_spawn_open == "detached" then
+    if detached then
         local command = wrapCommandEnv(argv, env)
         if not command then
-            if dispatchBin then
-                addBackground(out, afterglow.exec("worker-rec:" .. taskId, {
-                    dispatchBin,
-                    "tasks",
-                    "worker",
-                    taskId,
-                    "--state",
-                    "failed",
-                    "--reason",
-                    "preset cannot launch in a detached session",
-                }, { timeout_ms = 3000, max_bytes = 4096 }))
-            end
+            releaseSpawnLease(ds, config, addWorker, out, taskId, leasedBot, "failed", "preset cannot launch in a detached session")
             return false
         end
         local sessName = spawnMod.freeSessionName("worker-" .. taskId, muxSessions)
@@ -556,6 +872,7 @@ local function spawnTaskWorker(
             ds.pending_workers[taskId] = metaEntry
             return true
         end
+        releaseSpawnLease(ds, config, addWorker, out, taskId, leasedBot, "pending", "worker spawn effect queue full")
         return false
     end
 
@@ -563,10 +880,11 @@ local function spawnTaskWorker(
         ds.pending_workers[taskId] = metaEntry
         return true
     end
+    releaseSpawnLease(ds, config, addWorker, out, taskId, leasedBot, "pending", "worker spawn effect queue full")
     return false
 end
 
-function M.handlePanelOutput(ds: DeckState, stdout: string?)
+function M.handlePanelOutput(ds: DeckState, stdout: string?, terminal: any?)
     if type(stdout) ~= "string" then
         return
     end
@@ -576,7 +894,63 @@ function M.handlePanelOutput(ds: DeckState, stdout: string?)
         if type(decoded.settings) == "table" and type(decoded.settings["auto-spawn"]) == "string" then
             ds.auto_spawn = decoded.settings["auto-spawn"] ~= "off"
         end
+        local livePane: { [number]: boolean }? = nil
+        if type(terminal) == "table" and type(terminal.panes) == "table" then
+            livePane = {}
+            for _, pane in ipairs(terminal.panes) do
+                local pid = type(pane) == "table" and positiveInt(pane.id) or nil
+                if pid then
+                    livePane[pid] = true
+                end
+            end
+        end
+        if type(decoded.tasks) == "table" then
+            for _, task in ipairs(decoded.tasks) do
+                if type(task) == "table" then
+                    local wp = positiveInt(task.worker_pane)
+                    local spawnState = type(task.spawn_state) == "string" and task.spawn_state or ""
+                    local taskState = type(task.state) == "string" and task.state or ""
+                    if wp and (livePane == nil or livePane[wp] == true)
+                        and spawnState ~= "exited" and spawnState ~= "failed"
+                        and taskState ~= "done" and taskState ~= "failed" and taskState ~= "cancelled" then
+                        ds.worker_panes[wp] = true
+                        ds.worker_pane_missing[wp] = nil
+                    end
+                end
+            end
+        end
     end
+end
+
+-- Releases every leased task in a `dispatch-ready` response when auto-spawn
+-- turned off while the command was in flight.
+function M.releaseDispatchOutput(
+    ds: DeckState,
+    stdout: string?,
+    config: { [string]: any },
+    addWorker: ({ any }, any) -> boolean,
+    out: { any },
+    reason: string
+): number
+    if type(stdout) ~= "string" or stdout == "" then
+        return 0
+    end
+    local parsed = json.decode(stdout)
+    if type(parsed) ~= "table" or type(parsed.spawn) ~= "table" then
+        return 0
+    end
+    local released = 0
+    for _, item in ipairs(parsed.spawn) do
+        if type(item) == "table" then
+            local taskId = validToken(item.task or item.task_id, 48)
+            if taskId and ds.pending_workers[taskId] == nil then
+                if releaseSpawnLease(ds, config, addWorker, out, taskId, validBotId(item.bot), "pending", reason) then
+                    released += 1
+                end
+            end
+        end
+    end
+    return released
 end
 
 function M.handleDispatchOutput(
@@ -584,7 +958,7 @@ function M.handleDispatchOutput(
     config: { [string]: any },
     muxSessions: { st.MuxSession },
     add: ({ any }, any?) -> boolean,
-    addBackground: ({ any }, any) -> boolean,
+    addWorker: ({ any }, any) -> boolean,
     out: { any },
     terminal: any,
     stdout: string?
@@ -599,9 +973,24 @@ function M.handleDispatchOutput(
     local spawned = 0
     for _, item in ipairs(parsed.spawn) do
         if spawned >= MaxLaunchPerDispatch then
-            break
+            if type(item) == "table" then
+                local taskId = validToken(item.task or item.task_id, 48)
+                if taskId and ds.pending_workers[taskId] == nil then
+                    releaseSpawnLease(
+                        ds,
+                        config,
+                        addWorker,
+                        out,
+                        taskId,
+                        validBotId(item.bot),
+                        "pending",
+                        "exceeded per-dispatch launch cap"
+                    )
+                end
+            end
+            continue
         end
-        if spawnTaskWorker(ds, config, muxSessions, add, addBackground, out, terminal, item) then
+        if spawnTaskWorker(ds, config, muxSessions, add, addWorker, out, terminal, item) then
             spawned += 1
         end
     end
@@ -614,78 +1003,96 @@ function M.handleWorkerSpawnResult(
     panesMeta: { [number]: st.PaneMeta },
     tick: number,
     add: ({ any }, any?) -> boolean,
-    addBackground: ({ any }, any) -> boolean,
+    addWorker: ({ any }, any) -> boolean,
     out: { any },
     ev: any,
     taskId: string
 ): boolean
     local entry = ds.pending_workers[taskId]
     ds.pending_workers[taskId] = nil
-    local dispatchBin = (type(config.dispatch_command) == "table" and type(config.dispatch_command[1]) == "string")
-            and config.dispatch_command[1]
-        or nil
-    if entry and ev.ok then
+    if not entry then
+        return false
+    end
+    local dispatchBin, dbPath = dispatchWorkerTarget(config)
+    local data = type(ev.data) == "table" and ev.data or nil
+    if ev.ok then
         if entry.session then
+            local sessionName = (data and type(data.name) == "string" and data.name ~= "" and data.name) or entry.session
             if dispatchBin then
-                addBackground(out, afterglow.exec("worker-rec:" .. taskId, {
-                    dispatchBin,
-                    "tasks",
-                    "worker",
-                    taskId,
-                    "--session",
-                    entry.session,
-                    "--state",
-                    "running",
-                }, { timeout_ms = 3000, max_bytes = 4096 }))
+                enqueueWorkerOp(
+                    ds,
+                    addWorker,
+                    out,
+                    "worker-rec:" .. taskId,
+                    buildWorkerArgv(dispatchBin, dbPath, {
+                        taskId,
+                        "--session",
+                        sessionName,
+                        "--state",
+                        "running",
+                    })
+                )
             end
-            if ev.terminal.active_pane and ev.terminal.active_pane ~= 0 then
-                add(out, afterglow.notify("Agent Fleet", "Spawned " .. entry.label .. " in detached session " .. entry.session, ev.terminal.active_pane))
+            if ev.terminal and ev.terminal.active_pane and ev.terminal.active_pane ~= 0 then
+                add(out, afterglow.notify("Agent Fleet", "Spawned " .. entry.label .. " in detached session " .. sessionName, ev.terminal.active_pane))
             end
-        else
-            local newPaneId = ev.data and tonumber(ev.data.pane_id or ev.data.pane or ev.data.id) or nil
-            if newPaneId then
-                local meta = st.ensure(panesMeta, newPaneId, tick)
-                meta.agent = st.cleanText(entry.label, 64)
-                meta.vars.agent_x_task = entry.task_id
-                if entry.account ~= "" then
-                    meta.vars.agent_x_account = entry.account
-                end
-                if entry.umbrella ~= "" then
-                    meta.vars.agent_x_umbrella = entry.umbrella
-                end
-                st.setState(panesMeta, newPaneId, "working", st.cleanText(entry.title, 120), tick, false, "agent")
-                add(out, afterglow.set_title(newPaneId, entry.label))
-                if dispatchBin then
-                    addBackground(out, afterglow.exec("worker-rec:" .. taskId, {
-                        dispatchBin,
-                        "tasks",
-                        "worker",
+            return true
+        end
+        local newPaneId = data
+                and (
+                    positiveInt(data.pane_id)
+                    or (type(data.pane) == "table" and positiveInt(data.pane.id))
+                    or positiveInt(data.pane)
+                    or positiveInt(data.id)
+                )
+            or nil
+        if newPaneId then
+            local meta = st.ensure(panesMeta, newPaneId, tick)
+            meta.agent = st.cleanText(entry.label, 64)
+            meta.vars.agent_x_task = entry.task_id
+            if entry.account ~= "" then
+                meta.vars.agent_x_account = entry.account
+            end
+            if entry.umbrella ~= "" then
+                meta.vars.agent_x_umbrella = entry.umbrella
+            end
+            ds.worker_panes[newPaneId] = true
+            ds.worker_pane_missing[newPaneId] = nil
+            st.setState(panesMeta, newPaneId, "working", st.cleanText(entry.title, 120), tick, false, "agent")
+            add(out, afterglow.set_title(newPaneId, entry.label))
+            if dispatchBin then
+                enqueueWorkerOp(
+                    ds,
+                    addWorker,
+                    out,
+                    "worker-rec:" .. taskId,
+                    buildWorkerArgv(dispatchBin, dbPath, {
                         taskId,
                         "--pane",
                         tostring(newPaneId),
                         "--state",
                         "running",
-                    }, { timeout_ms = 3000, max_bytes = 4096 }))
-                end
-                add(out, afterglow.notify("Agent Fleet", "Spawned worker tab for " .. entry.label, newPaneId))
+                    })
+                )
             end
+            add(out, afterglow.notify("Agent Fleet", "Spawned worker tab for " .. entry.label, newPaneId))
+            return true
         end
-        return true
-    elseif entry and not ev.ok and dispatchBin then
-        local code = ev.error and ev.error.code or ""
-        local nextState = code == "rate_limited" and "pending" or "failed"
-        local reason = (ev.error and ev.error.message) or "worker tab launch failed"
-        addBackground(out, afterglow.exec("worker-rec:" .. taskId, {
-            dispatchBin,
-            "tasks",
-            "worker",
-            taskId,
-            "--state",
-            nextState,
-            "--reason",
-            st.cleanText(reason, 120),
-        }, { timeout_ms = 3000, max_bytes = 4096 }))
+        releaseSpawnLease(ds, config, addWorker, out, taskId, entry.leased_bot, "failed", "worker pane id missing")
+        return false
     end
+    local code = (type(ev.error) == "table" and type(ev.error.code) == "string") and ev.error.code or ""
+    local transient = code == "rate_limited"
+        or code == "busy"
+        or code == "cancelled"
+        or code == "canceled"
+        or code == "no_pane"
+        or code == "out_of_scope"
+    local nextState = transient and "pending" or "failed"
+    local defaultReason = entry.session and "worker session launch failed" or "worker tab launch failed"
+    local reason = (type(ev.error) == "table" and type(ev.error.message) == "string" and ev.error.message ~= "" and ev.error.message)
+        or defaultReason
+    releaseSpawnLease(ds, config, addWorker, out, taskId, entry.leased_bot, nextState, reason)
     return false
 end
 
@@ -974,8 +1381,15 @@ function M.snapshotJson(ctx: any, stdin: any, terminal: any): string?
     return json.encode(buildSnapshot(ctx, pane, terminal))
 end
 
--- Forgets the views of a pane that closed.
-function M.paneClosed(ds: DeckState, paneId: number)
+-- Forgets the views of a pane that closed, and notifies the dispatcher when
+-- a tracked worker pane closes. Non-worker panes emit no subprocess.
+function M.paneClosed(
+    ds: DeckState,
+    paneId: number,
+    config: { [string]: any }?,
+    addWorker: (({ any }, any) -> boolean)?,
+    out: { any }?
+): boolean
     for token, view in pairs(ds.views) do
         if view.pane_id == paneId then
             ds.views[token] = nil
@@ -986,6 +1400,81 @@ function M.paneClosed(ds: DeckState, paneId: number)
             ds.dashboard_tab[winId] = nil
         end
     end
+    local validPaneId = positiveInt(paneId)
+    local wasWorker = validPaneId ~= nil and ds.worker_panes[validPaneId] == true
+    if validPaneId then
+        ds.worker_panes[validPaneId] = nil
+        ds.worker_pane_missing[validPaneId] = nil
+    end
+    if not wasWorker or not config or not addWorker or not out then
+        return false
+    end
+    local dispatchBin, dbPath = dispatchWorkerTarget(config)
+    if not dispatchBin then
+        return false
+    end
+    local argv = buildWorkerArgv(dispatchBin, dbPath, {
+        "--pane",
+        tostring(validPaneId),
+        "--state",
+        "exited",
+        "--reason",
+        "worker pane closed",
+    })
+    if not argv then
+        return false
+    end
+    enqueueWorkerOp(ds, addWorker, out, "worker-rec:pane:" .. tostring(validPaneId), argv)
+    return true
+end
+
+-- Checks tracked worker panes on each tick. A pane missing for
+-- `MissingWorkerPaneTicks` consecutive ticks triggers `M.paneClosed` once,
+-- covering dropped close callbacks without racing `closeTab`'s DeferredDelete.
+function M.tickWorkerPanes(
+    ds: DeckState,
+    terminal: any,
+    config: { [string]: any }?,
+    addWorker: (({ any }, any) -> boolean)?,
+    out: { any }?
+): number
+    if type(terminal) ~= "table" or type(terminal.panes) ~= "table" then
+        return 0
+    end
+    local livePane: { [number]: boolean } = {}
+    for _, pane in ipairs(terminal.panes) do
+        local pid = type(pane) == "table" and positiveInt(pane.id) or nil
+        if pid then
+            livePane[pid] = true
+        end
+    end
+    local tracked: { number } = {}
+    for pid in pairs(ds.worker_panes) do
+        table.insert(tracked, pid)
+    end
+    table.sort(tracked)
+    local exited = 0
+    for _, pid in ipairs(tracked) do
+        if livePane[pid] then
+            ds.worker_pane_missing[pid] = nil
+        else
+            local misses = (ds.worker_pane_missing[pid] or 0) + 1
+            if misses >= MissingWorkerPaneTicks then
+                ds.worker_pane_missing[pid] = nil
+                if M.paneClosed(ds, pid, config, addWorker, out) then
+                    exited += 1
+                end
+            else
+                ds.worker_pane_missing[pid] = misses
+            end
+        end
+    end
+    for pid in pairs(ds.worker_pane_missing) do
+        if not ds.worker_panes[pid] then
+            ds.worker_pane_missing[pid] = nil
+        end
+    end
+    return exited
 end
 
 -- The pane of the dashboard tab of the window @p winId, or nil.
@@ -1104,7 +1593,7 @@ local function perform(ctx: any, out: { any }, livePane: any, fresh: any, act: a
         if not extMod.argv(config.dispatch_command) then
             ctx.add(out, afterglow.notify("Agent Fleet", "dispatch_command is not configured", livePane))
         else
-            ctx.triggerDispatch(out)
+            ctx.triggerDispatch(out, fresh)
         end
     elseif act.action == "new_task" and providerBin and livePane then
         local titleRes, _, afterPrompt = ctx.awaitFresh(afterglow.prompt(livePane, "New task title", ""), fresh)
