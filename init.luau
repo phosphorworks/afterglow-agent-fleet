@@ -68,6 +68,7 @@ Opts.Defaults = {
     sections = {},
     panel_command = {},
     panel_refresh_seconds = 15,
+    remote_slots_poll_seconds = 20,
     dispatch_command = {},
     dispatch_refresh_seconds = 15,
     dispatch_watch = "",
@@ -97,6 +98,7 @@ Opts.Ranges = {
     held_request_wait_seconds = { 5, 120 },
     needs_refresh_seconds = { 5, 300 },
     panel_refresh_seconds = { 5, 300 },
+    remote_slots_poll_seconds = { 0, 300 },
     dispatch_refresh_seconds = { 5, 300 },
     dashboard_refresh_seconds = { 1, 60 },
     signal_channel = { 0, 7 },
@@ -180,6 +182,9 @@ local function normalizeConfig(raw: any): { [string]: any }
     -- The dashboard shows the fleet, so the sidebar shows only without it, unless the user set the option.
     if type(source.sidebar) ~= "boolean" then
         out.sidebar = out.dashboard == "off"
+    end
+    if out.remote_slots_poll_seconds > 0 and out.remote_slots_poll_seconds < 5 then
+        out.remote_slots_poll_seconds = 5
     end
     return out
 end
@@ -2418,6 +2423,7 @@ function script.on_timer(ev)
         maybeRunSources(out, false)
         deckMod.syncWatch(ds, config, packageHome, add, addBackground, out, tick, false)
         deckMod.maybeRunPanel(ds, config, Async.jobs, tick, jobRunning, addBackground, out, false)
+        deckMod.maybeRunRemoteSlotsProbe(ds, config, packageAssets.remote_slots_probe, addBackground, out, tick, hasRoom, false)
         if flushedWorkerOps == 0 and not deckMod.hasBusyWorkerOps(ds) then
             deckMod.maybeRunDispatch(ds, config, Async.jobs, tick, jobRunning, addBackground, out, false, false, ev.terminal)
         end
@@ -2594,7 +2600,13 @@ function script.on_result(ev)
         Async.jobs.panel = nil
         if ev.ok and ev.data then
             deckMod.handlePanelOutput(ds, ev.data.stdout, ev.terminal)
+            if ds.last_remote_slots_run < 0 then
+                deckMod.maybeRunRemoteSlotsProbe(ds, config, packageAssets.remote_slots_probe, addBackground, out, tick, hasRoom, false)
+            end
         end
+    elseif id == "remote-slots-probe" then
+        deckMod.handleRemoteSlotsOutput(ds, ev, config, tick)
+        return nil
     elseif string.sub(id, 1, 13) == "dispatch-cmd:" then
         local serial = tonumber(string.sub(id, 14))
         if serial ~= ds.dispatch_serial or ds.dispatch_cmd_key == "" then
@@ -4366,7 +4378,10 @@ function script.run_command(command, ev)
         maybeStartGh(out, ev.terminal)
         maybeRunNeeds(out, true)
         maybeRunSources(out, true)
+        ds.remote_slots_failures = 0
+        ds.remote_slots_backoff_until = -999
         deckMod.maybeRunPanel(ds, config, Async.jobs, tick, jobRunning, addBackground, out, true)
+        deckMod.maybeRunRemoteSlotsProbe(ds, config, packageAssets.remote_slots_probe, addBackground, out, tick, hasRoom, true)
         add(out, afterglow.output(ev, "refreshed\n"))
         return redraw(out, ev.terminal, true)
     elseif command == "spawn-worker" then

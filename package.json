@@ -7,7 +7,7 @@
   "permissions": {
     "terminal.read": "Reads the screen of agent panes to find their state and their subagents",
     "terminal.input": "Types the answers of triage into a pane with no request, inline diff review comments, PR feedback, and Ctrl+C to stop an agent",
-    "process": "Runs git, gh, ss and configured spawn preset check commands, opens the Fleet Deck and diff overlays, and starts agents in splits, tabs and detached sessions. Runs the configured needs, sections, panel and dispatch commands and their actions",
+    "process": "Runs git, gh, ss, read-only ssh slot probes and spawn preset checks, and opens the Fleet Deck and diff overlays. Starts agents and runs the configured needs, sections, panel and dispatch commands and their actions",
     "files.read": "Watches the configured dispatch_watch file so open tasks spawn worker tabs without delay",
     "open_url": "Opens pull requests and CI check pages in your browser, and copies changed file paths",
     "mux": "Shows, attaches, detaches and ends the mux sessions of agents, and moves a tab to a session that no window shows",
@@ -41,7 +41,8 @@
     "gh_probe": "tools/gh_probe.py",
     "diff_review": "tools/diff_review.py",
     "fleet_deck": "tools/fleet_deck.py",
-    "liveness_probe": "tools/liveness.py"
+    "liveness_probe": "tools/liveness.py",
+    "remote_slots_probe": "tools/remote_slots_probe.py"
   },
   "config": {
     "sidebar": "auto",
@@ -75,6 +76,7 @@
     "sections": [],
     "panel_command": [],
     "panel_refresh_seconds": 15,
+    "remote_slots_poll_seconds": 20,
     "dispatch_command": [],
     "dispatch_refresh_seconds": 15,
     "dispatch_watch": "",

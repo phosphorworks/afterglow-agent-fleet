@@ -78,6 +78,7 @@ a program in another pane gets no snapshot and answers no request with these com
 | `python3` | Runs the Git and PR probes, diff review, Fleet Deck overlay and agent hooks |
 | `git` | Shows worktrees, branch status and diffs |
 | `gh` (optional) | Shows PR status, CI checks and review comments |
+| `ssh` (optional) | Polls read-only remote build slot occupancy on eligible SSH hosts |
 
 ## Install
 
@@ -154,6 +155,7 @@ Set options under `Scripts.config.agent-fleet` in Afterglow's `config.json` or a
 | `inspector_width` | `40` | Right inspector width in columns |
 | `panel_command` | `[]` | Command returning panel JSON (such as `["nocti", "fleet", "panel"]`) |
 | `panel_refresh_seconds` | `15` | Poll interval in seconds for `panel_command` |
+| `remote_slots_poll_seconds` | `20` | Seconds between read-only SSH slot polls for eligible remote systems (0 disables polling, or 5-300) |
 | `dispatch_command` | `[]` | Command returning `{ "spawn": [...] }` JSON (such as `["nocti", "fleet", "dispatch-ready"]`) |
 | `dispatch_watch` | `""` | File path watched via `watch_file` for immediate dispatch |
 | `auto_spawn` | `true` | Spawn fresh worker tabs when `dispatch_command` returns ready tasks |
