@@ -1112,6 +1112,8 @@ local function compactPanel(panel: any): any
     return {
         slots = panel.slots,
         waiting = panel.waiting,
+        waiters = panel.waiters,
+        systems = panel.systems,
         settings = panel.settings,
         counts = panel.counts,
         usage_stop = panel.usage_stop,
