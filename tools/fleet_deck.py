@@ -145,6 +145,15 @@ TABS = [
     ("ops", "5", "Slots & Ops"),
 ]
 
+TAB_SHORT_LABELS = {
+    "fleet": "Fleet",
+    "tasks": "Tasks",
+    "bots": "Bots",
+    "needs": "Needs",
+    "changes": "PRs",
+    "ops": "Slots",
+}
+
 # The Fleet tab. The states and their order are those of state.luau (ICON and PRIORITY).
 STATE_ICON = {"blocked": "▲", "error": "✕", "working": "●", "done": "✓", "idle": "○", "queued": "◌"}
 STATE_PRIORITY = {"blocked": 4, "error": 3, "working": 2, "done": 1, "idle": 0}
@@ -1010,6 +1019,40 @@ class DeckState:
             if filter_match(self.filter_text, entry["title"], entry["detail"]):
                 items.append(entry)
 
+        remote_slots_map = dict(safe_dict(self.panel.get("remote_slots")))
+        remote_slots_map.update(safe_dict(self.snapshot.get("remote_slots")))
+
+        for raw_sys in safe_list(self.panel.get("systems")):
+            entry = _parse_system(raw_sys)
+            if entry is None:
+                continue
+            live = _parse_remote_slots(remote_slots_map.get(entry["name"]))
+            entry["remote_slots"] = live
+            live_fields = []
+            if live is not None:
+                if not live["reachable"]:
+                    live_fields.extend(["unreachable", live["error"]])
+                elif live["missing_tool"]:
+                    live_fields.append("no run-slot")
+                else:
+                    for sl in live["slots"]:
+                        live_fields.extend([sl["holder"], sl["command"], sl["state"]])
+                    for w in live["waiters"]:
+                        live_fields.extend([w["holder"], w["command"]])
+            if filter_match(
+                self.filter_text,
+                entry["name"],
+                entry["sys_kind"],
+                entry["host"],
+                entry["arch"],
+                entry["gpu"],
+                " ".join(f"#{t}" for t in entry["tags"]),
+                entry["state"],
+                entry["notes"],
+                *live_fields,
+            ):
+                items.append(entry)
+
         def _cell_text(cell):
             if isinstance(cell, str):
                 return sanitize(cell)
@@ -1065,40 +1108,6 @@ class DeckState:
                 "raw": sess,
             }
             if filter_match(self.filter_text, entry["title"], entry["detail"]):
-                items.append(entry)
-
-        remote_slots_map = dict(safe_dict(self.panel.get("remote_slots")))
-        remote_slots_map.update(safe_dict(self.snapshot.get("remote_slots")))
-
-        for raw_sys in safe_list(self.panel.get("systems")):
-            entry = _parse_system(raw_sys)
-            if entry is None:
-                continue
-            live = _parse_remote_slots(remote_slots_map.get(entry["name"]))
-            entry["remote_slots"] = live
-            live_fields = []
-            if live is not None:
-                if not live["reachable"]:
-                    live_fields.extend(["unreachable", live["error"]])
-                elif live["missing_tool"]:
-                    live_fields.append("no run-slot")
-                else:
-                    for sl in live["slots"]:
-                        live_fields.extend([sl["holder"], sl["command"], sl["state"]])
-                    for w in live["waiters"]:
-                        live_fields.extend([w["holder"], w["command"]])
-            if filter_match(
-                self.filter_text,
-                entry["name"],
-                entry["sys_kind"],
-                entry["host"],
-                entry["arch"],
-                entry["gpu"],
-                " ".join(f"#{t}" for t in entry["tags"]),
-                entry["state"],
-                entry["notes"],
-                *live_fields,
-            ):
                 items.append(entry)
         return items
 
@@ -1337,6 +1346,62 @@ class DeckState:
         return False
 
 
+def _tab_bar_fit(pills, badge, cols):
+    """Returns leading spaces (1 or 0) if all @p pills and @p badge fit in @p cols, else None."""
+    n = len(pills)
+    pills_w = sum(display_width(txt) for _, txt in pills) + max(0, n - 1)
+    badge_w = display_width(badge)
+    gap = 1 if (badge_w and n) else 0
+    if 1 + pills_w + gap + badge_w <= cols:
+        return 1
+    if pills_w + gap + badge_w <= cols:
+        return 0
+    return None
+
+
+def _layout_tabs(tabs, counts, active_tab, cols, auto_on):
+    """Picks the widest tab-bar tier where all tabs fit in @p cols.
+
+    Returns (pills, badge, lead) where pills is [(tid, text), ...], badge is "" when omitted,
+    and lead is 1 or 0 leading spaces.
+    """
+    full_badge = " Auto-spawn: ON " if auto_on else " Auto-spawn: OFF "
+    short_badge = " Auto:ON " if auto_on else " Auto:OFF "
+
+    def count_suffix(tid):
+        n = safe_int(counts.get(tid, 0), 0)
+        return f" ({n})" if n > 0 else ""
+
+    def short_of(tid, label):
+        return TAB_SHORT_LABELS.get(tid, label)
+
+    full_pills = [(tid, f" {num} {label}{count_suffix(tid)} ") for tid, num, label in tabs]
+    compact_pills = [(tid, f" {num} {short_of(tid, label)}{count_suffix(tid)} ") for tid, num, label in tabs]
+    tight_pills = [(tid, f" {num} {short_of(tid, label)} ") for tid, num, label in tabs]
+    active_short_pills = [
+        (tid, f" {num} {short_of(tid, label)} " if tid == active_tab else f" {num} ")
+        for tid, num, label in tabs
+    ]
+    num_pills = [(tid, f" {num} ") for tid, num, _ in tabs]
+
+    tiers = (
+        (full_pills, full_badge),
+        (compact_pills, full_badge),
+        (compact_pills, short_badge),
+        (compact_pills, ""),
+        (tight_pills, full_badge),
+        (tight_pills, short_badge),
+        (tight_pills, ""),
+        (active_short_pills, ""),
+        (num_pills, ""),
+    )
+    for pills, badge in tiers:
+        lead = _tab_bar_fit(pills, badge, cols)
+        if lead is not None:
+            return pills, badge, lead
+    return [(tid, f"{num}") for tid, num, _ in tabs], "", 0
+
+
 def render_lines(state, cols, rows, ansi=True):
     """Renders the full Fleet Deck frame as a list of exactly `rows` lines."""
     cols = max(40, safe_int(cols, 100))
@@ -1361,28 +1426,32 @@ def render_lines(state, cols, rows, ansi=True):
         if isinstance(settings.get("auto-spawn"), str)
         else bool(state.snapshot.get("auto_spawn", True))
     )
-    auto_badge = " Auto-spawn: ON " if auto_on else " Auto-spawn: OFF "
-    show_badge = cols >= 58
-    badge_w = display_width(auto_badge) if show_badge else 0
+    pills, auto_badge, lead = _layout_tabs(TABS, counts, state.tab, cols, auto_on)
+    badge_w = display_width(auto_badge)
 
-    tab_parts = [" "]
-    used = 1
-    for tid, num, label in TABS:
-        n = counts.get(tid, 0)
-        pill_txt = f" {num} {label}" + (f" ({n})" if n else "") + " "
-        w = display_width(pill_txt) + 1
-        if used + w > cols - badge_w:
+    tab_parts = []
+    used = 0
+    if lead:
+        tab_parts.append(sty(BG_BAR, " " * lead))
+        used += lead
+    for idx, (tid, pill_txt) in enumerate(pills):
+        pw = display_width(pill_txt)
+        sep = 1 if idx < len(pills) - 1 else 0
+        if used + pw + sep + badge_w > cols:
             break
-        state.hits.append((0, used, used + w - 1, ("tab", tid)))
+        state.hits.append((0, used, used + pw, ("tab", tid)))
         if tid == state.tab:
             tab_parts.append(sty(BG_ACCENT + FG_DARK + C_BOLD, pill_txt))
         else:
             tab_parts.append(sty(BG_SURFACE + FG_MUTED, pill_txt))
-        tab_parts.append(sty(BG_BAR, " "))
-        used += w
+        used += pw
+        if sep:
+            tab_parts.append(sty(BG_BAR, " "))
+            used += 1
     rem = max(0, cols - used - badge_w)
-    tab_parts.append(sty(BG_BAR, " " * rem))
-    if show_badge:
+    if rem:
+        tab_parts.append(sty(BG_BAR, " " * rem))
+    if auto_badge:
         if auto_on:
             tab_parts.append(sty(BG_GREEN_SOFT + FG_GREEN + C_BOLD, auto_badge))
         else:
