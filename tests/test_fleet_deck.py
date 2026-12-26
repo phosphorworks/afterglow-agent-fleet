@@ -817,6 +817,84 @@ class FleetDashboardTest(unittest.TestCase):
             self.assertIn(f'"{flag}"', deck)
         self.assertIn("AFTERGLOW_DECK_TOKEN", deck)
 
+    def test_fleet_all_prunes_gone_agents_and_zero_pane_sessions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proc_root = Path(tmp) / "proc"
+            proc_root.mkdir()
+            # Synthetic live sleeping PID 1001 and zombie PID 1002. PID 1003 does not exist.
+            for pid, comm, state, stime in (
+                (1001, "claude", "S", 11111),
+                (1002, "claude", "Z", 22222),
+            ):
+                pdir = proc_root / str(pid)
+                pdir.mkdir()
+                fields = [state, "1", "1", "1", "0", "-1", "0", "0", "0", "0", "0", "0", "0", "0", "0", "20", "0", "1", "0", str(stime)]
+                (pdir / "stat").write_text(f"{pid} ({comm}) " + " ".join(fields) + "\n", encoding="utf-8")
+
+            log_fresh = Path(tmp) / "fresh.jsonl"
+            log_fresh.write_text("{}\n", encoding="utf-8")
+            now = 2_000_000_000.0
+            os.utime(log_fresh, (now - 5, now - 5))
+
+            snap = {
+                "agents": [
+                    {"pane_id": 1, "name": "live-works", "state": "working", "pid": 1001, "comm": "claude", "starttime": 11111, "transcript_path": str(log_fresh)},
+                    {"pane_id": 2, "name": "live-untracked", "state": "working"},
+                    {"pane_id": 3, "name": "zombie-crashed", "state": "working", "pid": 1002, "comm": "claude", "starttime": 22222},
+                    {"pane_id": 4, "name": "dead-pid", "state": "done", "pid": 1003, "comm": "claude", "starttime": 33333},
+                    {"pane_id": 5, "name": "explicit-gone", "state": "done", "liveness": "gone"},
+                    {"pane_id": 6, "name": "explicit-ended", "state": "done", "ended": True},
+                ],
+                "mux_sessions": [
+                    {"name": "live-mux", "attached": False, "panes": 2, "working": 1, "blocked": 0, "done": 0},
+                    {"name": "empty-mux", "attached": False, "panes": 0, "working": 0, "blocked": 0, "done": 0},
+                ],
+                "panel": {"tasks": []},
+            }
+            state = fleet_deck.DeckState(snap, initial_tab="fleet")
+            items = state.fleet_all(now=now, proc_root=str(proc_root))
+            names = [it["raw"].get("name") for it in items]
+            self.assertEqual(names, ["live-works", "live-untracked", "live-mux"])
+
+    def test_bots_tab_marks_gone_bot_inactive(self):
+        snap = nocti_panel_snapshot()
+        snap["panel"]["bots"][0]["liveness"] = "gone"
+        state = fleet_deck.DeckState(snap, initial_tab="bots")
+        rendered = "\n".join(fleet_deck.render_lines(state, 120, 28, ansi=False))
+        # nocti has session=True but liveness="gone", so its indicator must be inactive ○.
+        nocti_line = next(ln for ln in rendered.splitlines() if "nocti" in ln and "dev" in ln)
+        self.assertIn("○", nocti_line)
+        self.assertNotIn("●", nocti_line)
+
+    def test_luau_invariants_locals_encompassing_and_deck_tracking(self):
+        # init.luau must stay well below Luau's 200 top-level local chunk limit.
+        init_src = (ROOT / "init.luau").read_text(encoding="utf-8")
+        top_locals = [ln for ln in init_src.splitlines() if re.match(r"^local\b", ln)]
+        self.assertLess(len(top_locals), 180, f"init.luau has {len(top_locals)} top-level locals")
+
+        manifest = json.loads((ROOT / "package.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["assets"].get("liveness_probe"), "tools/liveness.py")
+        self.assertTrue((ROOT / "tools" / "liveness.py").is_file())
+
+        # Verify encompassing, grouping, liveness, batching, and deck-tab fixes are wired.
+        self.assertIn("st.clearAgent", init_src)
+        self.assertIn("deckMod.syncDashboardTabs", init_src)
+        self.assertIn("deckMod.dashboardIds", init_src)
+        self.assertIn("liveness-probe", init_src)
+        self.assertIn("gh-batch", init_src)
+        wt_src = (ROOT / "worktree.luau").read_text(encoding="utf-8")
+        self.assertIn("function M.normalizePath", wt_src)
+        self.assertIn("function M.enclosingWorktree", wt_src)
+        git_src = (ROOT / "git.luau").read_text(encoding="utf-8")
+        self.assertIn("function M.lookupByCwd", git_src)
+        self.assertIn("function M.ghBatchStatusEffect", git_src)
+        sidebar_src = (ROOT / "sidebar.luau").read_text(encoding="utf-8")
+        self.assertIn("occupied_pane", sidebar_src)
+        self.assertIn("seenPane", sidebar_src)
+        deck_src = (ROOT / "deck.luau").read_text(encoding="utf-8")
+        self.assertIn("function M.syncDashboardTabs", deck_src)
+        self.assertIn("function M.dashboardIds", deck_src)
+
 
 class InstallHooksTest(unittest.TestCase):
     def test_install_and_uninstall_wrappers(self):

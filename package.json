@@ -40,7 +40,8 @@
     "git_probe": "tools/git_probe.py",
     "gh_probe": "tools/gh_probe.py",
     "diff_review": "tools/diff_review.py",
-    "fleet_deck": "tools/fleet_deck.py"
+    "fleet_deck": "tools/fleet_deck.py",
+    "liveness_probe": "tools/liveness.py"
   },
   "config": {
     "sidebar": "auto",

@@ -164,17 +164,34 @@ class GhProbeTests(unittest.TestCase):
         trimmed = gh_probe.trim_log_tail(long_log, max_lines=5, max_chars=200)
         self.assertEqual(trimmed.splitlines(), ["line 95", "line 96", "line 97", "line 98", "line 99"])
 
-    def _run_with_path(self, args, path_env):
-        env = os.environ.copy()
-        env["PATH"] = path_env
-        return subprocess.run(
-            [sys.executable, "-I", str(TOOLS_DIR / "gh_probe.py")] + args,
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            check=False,
-        )
+    def _run_with_path(self, args, path_env, extra_env=None):
+        with tempfile.TemporaryDirectory() as home_tmp:
+            env = os.environ.copy()
+            env["PATH"] = path_env
+            env["HOME"] = home_tmp
+            env["XDG_CONFIG_HOME"] = os.path.join(home_tmp, "config")
+            for key in (
+                "DBUS_SESSION_BUS_ADDRESS",
+                "WAYLAND_DISPLAY",
+                "DISPLAY",
+                "GH_CONFIG_DIR",
+                "GH_HEADLESS_CONFIG_DIR",
+                "AFTERGLOW_GH_HEADLESS",
+                "GH_TOKEN",
+                "GITHUB_TOKEN",
+            ):
+                env.pop(key, None)
+            if extra_env:
+                env.update(extra_env)
+            return subprocess.run(
+                [sys.executable, "-I", str(TOOLS_DIR / "gh_probe.py")] + args,
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=30,
+                check=False,
+            )
 
     def test_missing_gh_prints_nogh(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -284,6 +301,390 @@ sys.exit(1)
             self.assertIn("Guard nil branch label.", comments.stdout)
             self.assertNotIn("Already fixed", comments.stdout)
             self.assertIn("Please add test coverage.", comments.stdout)
+
+    def test_has_live_plasmashell_and_headless_gh_config_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_true = root / "bin-true"
+            bin_false = root / "bin-false"
+            bin_hang = root / "bin-hang"
+            for d in (bin_true, bin_false, bin_hang):
+                d.mkdir()
+            (bin_true / "busctl").write_text("#!/bin/sh\necho 'b true'\n", encoding="utf-8")
+            (bin_false / "busctl").write_text("#!/bin/sh\necho 'b false'\n", encoding="utf-8")
+            (bin_hang / "busctl").write_text("#!/bin/sh\nexec sleep 5\n", encoding="utf-8")
+            for p in (bin_true / "busctl", bin_false / "busctl", bin_hang / "busctl"):
+                p.chmod(0o755)
+
+            self.addCleanup(gh_probe._PLASMASHELL_CACHE.clear)
+            gh_probe._PLASMASHELL_CACHE.clear()
+            # Missing D-Bus address or display -> headless (no subprocess called).
+            self.assertFalse(gh_probe.has_live_plasmashell({"PATH": str(bin_true), "WAYLAND_DISPLAY": "w0"}))
+            self.assertFalse(gh_probe.has_live_plasmashell({"PATH": str(bin_true), "DBUS_SESSION_BUS_ADDRESS": "unix:path=/tmp/x"}))
+
+            # Explicit override env.
+            self.assertFalse(gh_probe.has_live_plasmashell({"AFTERGLOW_GH_HEADLESS": "1"}))
+            self.assertTrue(gh_probe.has_live_plasmashell({"AFTERGLOW_GH_HEADLESS": "0"}))
+
+            # Fake busctl returning true vs false vs hanging past timeout.
+            base = {"DBUS_SESSION_BUS_ADDRESS": "unix:path=/tmp/fake-bus", "WAYLAND_DISPLAY": "wayland-test"}
+            self.assertTrue(gh_probe.has_live_plasmashell(dict(base, PATH=str(bin_true))))
+            self.assertFalse(gh_probe.has_live_plasmashell(dict(base, PATH=str(bin_false))))
+            with mock_attr(gh_probe, "_DBUS_PROBE_TIMEOUT", 0.15):
+                start = time.monotonic()
+                self.assertFalse(gh_probe.has_live_plasmashell(dict(base, PATH=str(bin_hang))))
+                self.assertLess(time.monotonic() - start, 2.0)
+
+            # Headless GH_CONFIG_DIR fallback activates when no plasmashell owns D-Bus.
+            xdg = root / "xdg"
+            headless_cfg = xdg / "gh-headless"
+            headless_cfg.mkdir(parents=True)
+            env_headless = gh_probe.build_gh_env({
+                "HOME": str(root),
+                "XDG_CONFIG_HOME": str(xdg),
+                "DBUS_SESSION_BUS_ADDRESS": "unix:path=/tmp/fake-bus",
+                "WAYLAND_DISPLAY": "wayland-test",
+                "PATH": str(bin_false),
+            })
+            self.assertEqual(env_headless.get("GH_CONFIG_DIR"), str(headless_cfg))
+            self.assertEqual(env_headless.get("GH_PROMPT_DISABLED"), "1")
+            self.assertEqual(env_headless.get("GH_NO_UPDATE_NOTIFIER"), "1")
+            self.assertNotIn("DBUS_SESSION_BUS_ADDRESS", env_headless)
+
+            # Explicit GH_CONFIG_DIR or GH_TOKEN is never clobbered.
+            custom_cfg = str(root / "custom-gh")
+            env_explicit = gh_probe.build_gh_env({
+                "HOME": str(root),
+                "XDG_CONFIG_HOME": str(xdg),
+                "GH_CONFIG_DIR": custom_cfg,
+                "PATH": str(bin_false),
+            })
+            self.assertEqual(env_explicit.get("GH_CONFIG_DIR"), custom_cfg)
+            self.assertEqual(env_explicit.get("GH_PROMPT_DISABLED"), "1")
+
+            env_token = gh_probe.build_gh_env({
+                "HOME": str(root),
+                "XDG_CONFIG_HOME": str(xdg),
+                "GH_TOKEN": "test-token",
+                "PATH": str(bin_false),
+            })
+            self.assertNotIn("GH_CONFIG_DIR", env_token)
+
+            # Live plasmashell preserves D-Bus and does not force GH_CONFIG_DIR,
+            # but run_gh retries once with headless config on keyring failure.
+            gh_bin = bin_true / "gh"
+            gh_bin.write_text(
+                f"""#!{sys.executable}
+import os, sys
+if os.environ.get("GH_CONFIG_DIR") == {str(headless_cfg)!r}:
+    print("ok-headless")
+    sys.exit(0)
+sys.stderr.write("failed to open KWallet keyring via org.freedesktop.secrets\\n")
+sys.exit(1)
+""",
+                encoding="utf-8",
+            )
+            gh_bin.chmod(0o755)
+            old_env = dict(os.environ)
+            try:
+                os.environ.clear()
+                os.environ.update({
+                    "HOME": str(root),
+                    "XDG_CONFIG_HOME": str(xdg),
+                    "DBUS_SESSION_BUS_ADDRESS": "unix:path=/tmp/fake-bus",
+                    "WAYLAND_DISPLAY": "wayland-test",
+                    "PATH": str(bin_true),
+                })
+                gh_probe._PLASMASHELL_CACHE.clear()
+                rc, out, err = gh_probe.run_gh(str(root), ["auth", "status"])
+            finally:
+                os.environ.clear()
+                os.environ.update(old_env)
+            self.assertEqual((rc, out.strip()), (0, "ok-headless"), err)
+
+    def test_batch_status_graphql_and_partial_error_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "a").mkdir()
+            (root / "b").mkdir()
+            repo_a = make_test_repo(root / "a")
+            run_git(repo_a, "remote", "add", "origin", "git@github.com:org/repo-a.git")
+            run_git(repo_a, "checkout", "-b", "feat/one")
+
+            repo_b = make_test_repo(root / "b")
+            run_git(repo_b, "remote", "add", "origin", "https://github.com/org/repo-b.git")
+            run_git(repo_b, "checkout", "-b", "feat/three")
+
+            self.assertEqual(gh_probe.parse_github_remote("git@github.com:org/repo-a.git"), ("org", "repo-a"))
+            self.assertEqual(gh_probe.parse_github_remote("https://github.com/org/repo-b.git"), ("org", "repo-b"))
+            self.assertIsNone(gh_probe.parse_github_remote("https://gitlab.com/org/repo-c.git"))
+
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            calls_log = root / "gh_calls.log"
+            stub = bin_dir / "gh"
+            stub.write_text(
+                f"""#!{sys.executable}
+import json, os, sys
+args = sys.argv[1:]
+with open({str(calls_log)!r}, "a", encoding="utf-8") as f:
+    f.write(json.dumps(args) + "\\n")
+mode = os.environ.get("STUB_MODE", "ok")
+
+def pr_payload(num, title, check_name):
+    return {{
+        "number": num,
+        "title": title,
+        "url": f"https://github.com/org/repo/pull/{{num}}",
+        "state": "OPEN",
+        "isDraft": False,
+        "reviewDecision": "APPROVED",
+        "mergeable": "MERGEABLE",
+        "statusCheckRollup": [{{"name": check_name, "conclusion": "SUCCESS", "detailsUrl": "https://github.com/org/repo/actions/runs/1/job/2"}}],
+        "reviews": [{{"state": "COMMENTED", "body": "Looks solid", "author": {{"login": "alice"}}}}],
+        "comments": [],
+    }}
+
+if args[:2] == ["api", "graphql"]:
+    if mode == "graphql-fail":
+        sys.stderr.write("GraphQL unavailable\\n")
+        sys.exit(1)
+    # Extract -f/-F variables from argv
+    vars_map = {{}}
+    i = 2
+    while i < len(args):
+        if args[i] in ("-f", "-F") and i + 1 < len(args):
+            k, _, v = args[i + 1].partition("=")
+            vars_map[k] = v
+            i += 2
+        else:
+            i += 1
+    query = vars_map.get("query", "")
+    data = {{}}
+    errors = []
+    # Match r<ri>: repository(owner: $o<ri>, name: $r<ri>) with nested p<pi>: pullRequests(headRefName: $b<pi>, ...)
+    import re
+    repo_blocks = re.findall(r"(r\\d+):\\s*repository\\(owner:\\s*\\$(o\\d+),\\s*name:\\s*\\$(r\\d+)\\)\\s*\\{{(.*?)\\n\\}}", query, re.S)
+    for r_alias, o_var, r_var, body in repo_blocks:
+        repo = vars_map.get(r_var, "")
+        if mode == "partial-error" and repo == "repo-b":
+            data[r_alias] = None
+            errors.append({{"path": [r_alias], "message": "temporary repo-b error"}})
+            continue
+        r_obj = {{}}
+        for p_alias, b_var in re.findall(r"(p\\d+):\\s*pullRequests\\(headRefName:\\s*\\$(b\\d+)", body):
+            branch = vars_map.get(b_var, "")
+            if branch == "feat/one":
+                node = {{
+                    "number": 101,
+                    "title": "PR One",
+                    "url": "https://github.com/org/repo-a/pull/101",
+                    "state": "OPEN",
+                    "isDraft": False,
+                    "reviewDecision": "APPROVED",
+                    "mergeable": "MERGEABLE",
+                    "reviews": {{"nodes": [{{"state": "CHANGES_REQUESTED", "body": "Fix edge case", "author": {{"login": "alice"}}}}]}},
+                    "comments": {{"nodes": [{{"body": "hi", "author": {{"login": "bob"}}}}]}},
+                    "commits": {{"nodes": [{{"commit": {{"statusCheckRollup": {{"contexts": {{"nodes": [
+                        {{"__typename": "CheckRun", "name": "ci-one", "status": "COMPLETED", "conclusion": "SUCCESS", "detailsUrl": "https://github.com/org/repo-a/actions/runs/5/job/6"}}
+                    ]}}}}}}}}]}},
+                }}
+                if "reviewThreads" in query:
+                    node["reviewThreads"] = {{
+                        "nodes": [
+                            {{"isResolved": True, "isOutdated": False, "path": "done.py", "line": 1, "comments": {{"nodes": [{{"author": {{"login": "bob"}}, "body": "Resolved"}}]}}}},
+                            {{"isResolved": False, "isOutdated": False, "path": "live.py", "line": 42, "comments": {{"nodes": [{{"author": {{"login": "carol"}}, "body": "Unresolved note"}}]}}}},
+                        ]
+                    }}
+                r_obj[p_alias] = {{"nodes": [node]}}
+            elif branch == "feat/two":
+                r_obj[p_alias] = {{"nodes": []}}
+            elif branch == "feat/three":
+                r_obj[p_alias] = {{
+                    "nodes": [{{
+                        "number": 202,
+                        "title": "PR Three",
+                        "url": "https://github.com/org/repo-b/pull/202",
+                        "state": "OPEN",
+                        "isDraft": True,
+                        "reviewDecision": "REVIEW_REQUIRED",
+                        "mergeable": "CONFLICTING",
+                        "reviews": {{"nodes": []}},
+                        "comments": {{"nodes": []}},
+                        "commits": {{"nodes": [{{"commit": {{"statusCheckRollup": {{"contexts": {{"nodes": [
+                            {{"__typename": "CheckRun", "name": "ci-three", "status": "COMPLETED", "conclusion": "FAILURE", "detailsUrl": "https://github.com/org/repo-b/actions/runs/7/job/8"}}
+                        ]}}}}}}}}]}},
+                    }}]
+                }}
+        data[r_alias] = r_obj
+    out = {{"data": data}}
+    if errors:
+        out["errors"] = errors
+    print(json.dumps(out))
+    sys.exit(0)
+
+if args[:2] == ["pr", "view"]:
+    branch = args[2] if len(args) > 2 and not args[2].startswith("-") else ""
+    if branch == "feat/two":
+        sys.stderr.write("no pull requests found for branch\\n")
+        sys.exit(1)
+    if branch == "feat/three":
+        print(json.dumps(pr_payload(202, "PR Three Fallback", "ci-three-fb")))
+        sys.exit(0)
+    print(json.dumps(pr_payload(101, "PR One Fallback", "ci-one-fb")))
+    sys.exit(0)
+
+sys.exit(1)
+""",
+                encoding="utf-8",
+            )
+            stub.chmod(0o755)
+            path_env = f"{bin_dir}:{os.environ.get('PATH', '')}"
+            targets = [
+                {"key": "k1", "cwd": str(repo_a), "branch": "feat/one"},
+                {"key": "k2", "cwd": str(repo_a), "branch": "feat/two"},
+                {"key": "k3", "cwd": str(repo_b), "branch": "feat/three"},
+            ]
+
+            def parse_batch(stdout):
+                sections = {}
+                cur = None
+                for ln in stdout.splitlines():
+                    if ln.startswith("ITEM\t"):
+                        cur = ln.split("\t", 1)[1]
+                        sections[cur] = []
+                    elif cur is not None:
+                        sections[cur].append(ln)
+                return sections
+
+            # 1. Full GraphQL batch: 3 targets across 2 repos -> 1 graphql call, 0 pr view calls.
+            calls_log.unlink(missing_ok=True)
+            res = self._run_with_path(
+                ["batch-status", "--targets", json.dumps(targets)],
+                path_env,
+                extra_env={"HOME": str(root), "STUB_MODE": "ok"},
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            calls = [json.loads(ln) for ln in calls_log.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(len(calls), 1, calls)
+            self.assertEqual(calls[0][:2], ["api", "graphql"])
+            sections = parse_batch(res.stdout)
+            self.assertEqual(set(sections), {"k1", "k2", "k3"})
+            self.assertTrue(sections["k1"][0].startswith("PR\t101\tOPEN\t0\tAPPROVED\tMERGEABLE"))
+            self.assertIn("CHK\tpass\tci-one\t", "\n".join(sections["k1"]))
+            self.assertEqual(sections["k2"], ["NOPR"])
+            self.assertTrue(sections["k3"][0].startswith("PR\t202\tOPEN\t1\tREVIEW_REQUIRED\tCONFLICTING"))
+            self.assertIn("CHK\tfail\tci-three\t", "\n".join(sections["k3"]))
+
+            # 2. Partial GraphQL error: only errored target (k3) falls back to gh pr view.
+            calls_log.unlink(missing_ok=True)
+            res_part = self._run_with_path(
+                ["batch-status", "--targets", json.dumps(targets)],
+                path_env,
+                extra_env={"HOME": str(root), "STUB_MODE": "partial-error"},
+            )
+            self.assertEqual(res_part.returncode, 0, res_part.stderr)
+            calls = [json.loads(ln) for ln in calls_log.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual([c[:2] for c in calls], [["api", "graphql"], ["pr", "view"]])
+            self.assertIn("feat/three", calls[1])
+            sections_part = parse_batch(res_part.stdout)
+            self.assertIn("PR One", sections_part["k1"][0])
+            self.assertEqual(sections_part["k2"], ["NOPR"])
+            self.assertIn("PR Three Fallback", sections_part["k3"][0])
+
+            # 3. Total GraphQL failure: falls back cleanly to gh pr view for all targets.
+            calls_log.unlink(missing_ok=True)
+            res_fb = self._run_with_path(
+                ["batch-status", "--targets", json.dumps(targets)],
+                path_env,
+                extra_env={"HOME": str(root), "STUB_MODE": "graphql-fail"},
+            )
+            self.assertEqual(res_fb.returncode, 0, res_fb.stderr)
+            calls = [json.loads(ln) for ln in calls_log.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(calls[0][:2], ["api", "graphql"])
+            self.assertEqual(sum(1 for c in calls if c[:2] == ["pr", "view"]), 3)
+            sections_fb = parse_batch(res_fb.stdout)
+            self.assertIn("PR One Fallback", sections_fb["k1"][0])
+            self.assertEqual(sections_fb["k2"], ["NOPR"])
+            self.assertIn("PR Three Fallback", sections_fb["k3"][0])
+
+            # 4. pr-comments with a GitHub remote uses 1 GraphQL call and 0 pr view/repo view calls.
+            calls_log.unlink(missing_ok=True)
+            res_c = self._run_with_path(
+                ["pr-comments", str(repo_a), "feat/one"],
+                path_env,
+                extra_env={"HOME": str(root), "STUB_MODE": "ok"},
+            )
+            self.assertEqual(res_c.returncode, 0, res_c.stderr)
+            calls = [json.loads(ln) for ln in calls_log.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(len(calls), 1, calls)
+            self.assertEqual(calls[0][:2], ["api", "graphql"])
+            self.assertIn("live.py:42", res_c.stdout)
+            self.assertIn("Unresolved note", res_c.stdout)
+            self.assertNotIn("Resolved", res_c.stdout)
+            self.assertIn("Fix edge case", res_c.stdout)
+
+    def test_graphql_branch_quoting_and_global_error_short_circuit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "r").mkdir()
+            repo = make_test_repo(root / "r")
+            run_git(repo, "remote", "add", "origin", "git@github.com:org/repo-q.git")
+
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            calls_log = root / "calls.log"
+            stub = bin_dir / "gh"
+            stub.write_text(
+                f"""#!{sys.executable}
+import json, os, sys
+args = sys.argv[1:]
+with open({str(calls_log)!r}, "a", encoding="utf-8") as f:
+    f.write(json.dumps(args) + "\\n")
+mode = os.environ.get("STUB_MODE", "quote")
+if mode == "auth-err":
+    sys.stderr.write("HTTP 401: Bad credentials (gh auth login)\\n")
+    sys.exit(1)
+if args[:2] == ["api", "graphql"]:
+    print(json.dumps({{"data": {{"r0": {{"p0": {{"nodes": []}}}}}}}}))
+    sys.exit(0)
+sys.exit(1)
+""",
+                encoding="utf-8",
+            )
+            stub.chmod(0o755)
+            path_env = f"{bin_dir}:{os.environ.get('PATH', '')}"
+
+            # Branch names with quotes, braces, and $ are passed as GraphQL variables, never interpolated.
+            tricky_branch = 'feat/"quoted"{brace}$var'
+            targets = [{"key": "kq", "cwd": str(repo), "branch": tricky_branch}]
+            res = self._run_with_path(
+                ["batch-status", "--targets", json.dumps(targets)],
+                path_env,
+                extra_env={"STUB_MODE": "quote"},
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            calls = [json.loads(ln) for ln in calls_log.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(len(calls), 1, calls)
+            self.assertIn(f"b0={tricky_branch}", calls[0])
+            query_arg = next(a for a in calls[0] if a.startswith("query="))
+            self.assertNotIn(tricky_branch, query_arg)
+
+            # Global auth error skips redundant per-item gh pr view retries.
+            calls_log.unlink(missing_ok=True)
+            targets2 = [
+                {"key": "k1", "cwd": str(repo), "branch": "feat/a"},
+                {"key": "k2", "cwd": str(repo), "branch": "feat/b"},
+            ]
+            res_auth = self._run_with_path(
+                ["batch-status", "--targets", json.dumps(targets2)],
+                path_env,
+                extra_env={"STUB_MODE": "auth-err"},
+            )
+            self.assertEqual(res_auth.returncode, 0, res_auth.stderr)
+            calls = [json.loads(ln) for ln in calls_log.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(len(calls), 1, calls)
+            self.assertIn("UNAVAILABLE\tHTTP 401", res_auth.stdout)
 
 
 class DiffReviewTests(unittest.TestCase):
@@ -1221,6 +1622,169 @@ class HookAgyRequestTests(unittest.TestCase):
         self.assertEqual(self.run_hook(dict(self.PRE_TOOL, toolCall="x"), "--wait"), {})
         self.assertFalse(self.stdin.exists())
 
+    def test_pre_invocation_first_turn_zero_and_empty_json_response(self):
+        # invocationNum == 0 triggers first-turn init (clear-finished + working) and returns {}.
+        first = {
+            "hookEventName": "PreInvocation",
+            "conversationId": "c1",
+            "rootConversationId": "c1",
+            "invocationNum": 0,
+            "lastUserInput": "fix the fleet bug",
+            "transcriptPath": str(self.root / "c1.jsonl"),
+        }
+        out = self.run_hook(first)
+        self.assertEqual(out, {})
+        self.assertNotIn("terminationBehavior", out)
+        runs = self.runs()
+        self.assertIn("run agent-fleet subagent clear-finished", runs)
+        self.assertTrue(any(r.startswith("run agent-fleet report working ") for r in runs), runs)
+
+        # invocationNum == 1 is NOT the first turn: does not re-run first-turn init, still returns {}.
+        self.log.unlink(missing_ok=True)
+        second = dict(first, invocationNum=1, lastUserInput="continue")
+        self.assertEqual(self.run_hook(second), {})
+        self.assertEqual(self.runs(), [])
+
+        # Boolean False must not be mistaken for integer 0.
+        self.log.unlink(missing_ok=True)
+        bool_inv = dict(first, invocationNum=False)
+        self.assertEqual(self.run_hook(bool_inv), {})
+        self.assertEqual(self.runs(), [])
+
+        # Omitted invocationNum (None) still runs first-turn init and returns {}.
+        self.log.unlink(missing_ok=True)
+        omitted = dict(first)
+        del omitted["invocationNum"]
+        self.assertEqual(self.run_hook(omitted), {})
+        self.assertIn("run agent-fleet subagent clear-finished", self.runs())
+
+        # Subagent PreInvocation returns {} with no terminationBehavior.
+        sub = dict(first, conversationId="c2")
+        self.assertEqual(self.run_hook(sub), {})
+
+    def test_stop_and_session_end_return_empty_json_and_clear_state(self):
+        ctl_log = Path(self.env["CTL_LOG"])
+        # Root Stop variants must all return {} (never {"decision": "stop"}).
+        for extra in (
+            {"terminationReason": "COMPLETE"},
+            {"terminationReason": "ERROR", "error": "build failed"},
+            {"terminationReason": "USER_CANCELED"},
+            {"fullyIdle": False},
+        ):
+            payload = {"hookEventName": "Stop", "conversationId": "c1", "rootConversationId": "c1", **extra}
+            self.assertEqual(self.run_hook(payload), {}, extra)
+
+        # Subagent Stop returns {} as well.
+        sub_stop = {"hookEventName": "Stop", "conversationId": "c2", "rootConversationId": "c1"}
+        self.assertEqual(self.run_hook(sub_stop), {})
+
+        # PostToolUse manage_subagents supports PascalCase Action="kill_all".
+        self.log.unlink(missing_ok=True)
+        kill_all = {
+            "hookEventName": "PostToolUse",
+            "conversationId": "c1",
+            "rootConversationId": "c1",
+            "toolCall": {"name": "manage_subagents", "args": {"Action": "kill_all"}},
+        }
+        self.assertEqual(self.run_hook(kill_all), {})
+        self.assertIn("run agent-fleet subagent finish-all idle", self.runs())
+
+        # SessionEnd for agy clears subagents, clears transient vars, emits idle, marks liveness ended=True, returns {}.
+        self.log.unlink(missing_ok=True)
+        ctl_log.unlink(missing_ok=True)
+        session_end = {
+            "hookEventName": "SessionEnd",
+            "conversationId": "c1",
+            "rootConversationId": "c1",
+            "transcriptPath": str(self.root / "c1.jsonl"),
+        }
+        self.assertEqual(self.run_hook(session_end), {})
+        runs = self.runs()
+        self.assertIn("run agent-fleet subagent clear", runs)
+        self.assertIn("run agent-fleet report idle", runs)
+        ctl = ctl_log.read_text(encoding="utf-8")
+        self.assertIn("agent_step=", ctl)
+        self.assertIn("agent_progress=", ctl)
+        live_files = list((Path(self.env["XDG_RUNTIME_DIR"]) / "afterglow-agent-fleet").glob("live-*.json"))
+        self.assertEqual(len(live_files), 1)
+        live_rec = json.loads(live_files[0].read_text(encoding="utf-8"))
+        self.assertTrue(live_rec["ended"])
+        self.assertEqual(live_rec["pane_id"], 7)
+
+        # SessionEnd for Claude Code also clears state and marks liveness ended=True.
+        self.log.unlink(missing_ok=True)
+        ctl_log.unlink(missing_ok=True)
+        done = subprocess.run(
+            [sys.executable, "-I", str(HOOKS_DIR / "agent_hook.py"), "hook"],
+            input=json.dumps({"hook_event_name": "SessionEnd", "session_id": "s1"}),
+            env=self.env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            start_new_session=True,
+            check=False,
+        )
+        self.assertEqual((done.returncode, done.stdout, done.stderr), (0, "", ""))
+        self.assertIn("run agent-fleet subagent clear", self.runs())
+        self.assertIn("run agent-fleet report idle", self.runs())
+
+    def test_post_tool_use_kill_dict_result_and_liveness_permissions(self):
+        ctl_log = Path(self.env["CTL_LOG"])
+        # manage_subagents kill with valid list stops each subagent.
+        self.log.unlink(missing_ok=True)
+        kill_ok = {
+            "hookEventName": "PostToolUse",
+            "conversationId": "c1",
+            "rootConversationId": "c1",
+            "toolCall": {"name": "manage_subagents", "args": {"Action": "kill", "ConversationIds": ["sub-1", "sub-2"]}},
+        }
+        self.assertEqual(self.run_hook(kill_ok), {})
+        self.assertIn("run agent-fleet subagent stop sub-1 idle", self.runs())
+        self.assertIn("run agent-fleet subagent stop sub-2 idle", self.runs())
+
+        # Malformed non-list ConversationIds does not crash or emit stops.
+        self.log.unlink(missing_ok=True)
+        kill_bad = {
+            "hookEventName": "PostToolUse",
+            "conversationId": "c1",
+            "rootConversationId": "c1",
+            "toolCall": {"name": "manage_subagents", "args": {"Action": "kill", "ConversationIds": "not-a-list"}},
+        }
+        self.assertEqual(self.run_hook(kill_bad), {})
+        self.assertEqual(self.runs(), [])
+
+        # run_command with dict toolResult extracts PR and port enrichments cleanly.
+        ctl_log.unlink(missing_ok=True)
+        run_cmd = {
+            "hookEventName": "PostToolUse",
+            "conversationId": "c1",
+            "rootConversationId": "c1",
+            "toolCall": {"name": "run_command", "args": {"CommandLine": "gh pr create --fill"}},
+            "toolResult": {"stdout": "https://github.com/org/repo/pull/777\nListening on port 8080\n", "stderr": ""},
+        }
+        self.assertEqual(self.run_hook(run_cmd), {})
+        ctl_out = ctl_log.read_text(encoding="utf-8")
+        self.assertIn("agent_pr=#777", ctl_out)
+        self.assertIn("agent_port=8080", ctl_out)
+
+        # Liveness state directory is 0700 and live-*.json file is 0600.
+        state_dir = Path(self.env["XDG_RUNTIME_DIR"]) / "afterglow-agent-fleet"
+        self.assertEqual(stat.S_IMODE(state_dir.stat().st_mode), 0o700)
+        live_files = list(state_dir.glob("live-*.json"))
+        self.assertEqual(len(live_files), 1)
+        self.assertEqual(stat.S_IMODE(live_files[0].stat().st_mode) & 0o077, 0)
+
+        # Unset XDG_RUNTIME_DIR causes record_liveness to return cleanly without crashing.
+        old_env = dict(os.environ)
+        try:
+            os.environ.clear()
+            os.environ.update(self.env)
+            os.environ.pop("XDG_RUNTIME_DIR", None)
+            agent_hook.record_liveness({"transcriptPath": str(self.root / "t.jsonl")}, state="working")
+        finally:
+            os.environ.clear()
+            os.environ.update(old_env)
+
 
 @contextlib.contextmanager
 def mock_attr(module, name, value):
@@ -1565,6 +2129,79 @@ class HookStatusLineTests(unittest.TestCase):
         done, ctl = self.run_statusline(json.dumps(self.SAMPLE), "--", "echo", "line",
                                         env={"AFTERGLOW_PANE_ID": "", "AFTERGLOW_SOCKET": "", "TERM": "xterm"})
         self.assertEqual((done.stdout, ctl), ("line\n", ""))
+
+    def test_agy_usage_json_and_nocti_usage_formats(self):
+        # agy usage --json command.data.groups[].buckets[] format (takes max used across groups).
+        agy_usage = {
+            "command": {
+                "data": {
+                    "groups": [
+                        {
+                            "name": "gemini-pro",
+                            "buckets": [
+                                {"window": "five_hour", "remaining_fraction": 0.65, "reset_time": "2026-12-26T18:00:00Z"},
+                                {"window": "seven_day", "remaining_fraction": 0.80, "reset_time": "2026-12-30T00:00:00Z"},
+                            ],
+                        },
+                        {
+                            "name": "gemini-flash",
+                            "buckets": [
+                                {"window": "5h", "remaining_fraction": 0.40, "reset_time": "2026-12-26T18:00:00Z"},
+                                {"window": "7d", "remaining_fraction": 0.90, "reset_time": "2026-12-30T00:00:00Z"},
+                            ],
+                        },
+                    ]
+                }
+            }
+        }
+        vars_agy = agent_hook.statusline_vars(agy_usage)
+        self.assertEqual(vars_agy, {"agent_limits": "5h:60:1798308000,7d:20:1798588800"})
+
+        # Direct quotas/limits object with Unix ms reset timestamp and context_used_percentage.
+        agy_direct = {
+            "context_used_percentage": 52.4,
+            "quotas": {
+                "five_hour": {"remaining_fraction": 0.25, "resets_at": 1738425600000},
+                "weekly": {"used_percentage": 33.2, "reset_time": "2026-12-30T00:00:00+00:00"},
+            },
+        }
+        self.assertEqual(
+            agent_hook.statusline_vars(agy_direct),
+            {"agent_context": "52", "agent_limits": "5h:75:1738425600,7d:33:1798588800"},
+        )
+
+        # nocti usage.json flat schema.
+        nocti_usage = {
+            "context": {"used_percentage": 19},
+            "five_hour": {"used": 42, "resets_at": 1738425600},
+            "seven_day": {"used": 18, "resets_at": 1738857600},
+        }
+        self.assertEqual(
+            agent_hook.statusline_vars(nocti_usage),
+            {"agent_context": "19", "agent_limits": "5h:42:1738425600,7d:18:1738857600"},
+        )
+
+        # Null, boolean, NaN, out-of-range, or malformed agy usage fields never crash.
+        malformed = {
+            "command": {
+                "data": {
+                    "groups": [
+                        "not-a-dict",
+                        {
+                            "buckets": [
+                                "bad",
+                                {"window": "5h", "remaining_fraction": None, "reset_time": "not-a-date"},
+                                {"window": "5h", "remaining_fraction": -0.5},
+                                {"window": "7d", "remaining_fraction": 1.5},
+                                {"window": "7d", "remaining_fraction": True},
+                                {"window": "7d", "remaining_fraction": float("nan")},
+                            ]
+                        },
+                    ]
+                }
+            }
+        }
+        self.assertEqual(agent_hook.statusline_vars(malformed), {})
 
 
 class HookTaskTests(unittest.TestCase):

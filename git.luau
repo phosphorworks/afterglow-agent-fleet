@@ -3,6 +3,7 @@
 
 -- Git, worktree, diff-result and GitHub PR/CI state parsing and actions.
 local st = require("state")
+local json = require("json")
 
 local M = {}
 
@@ -122,6 +123,53 @@ function M.formatStat(ins: number, dels: number): string
     return ""
 end
 
+local function cleanPath(p: string?): string
+    if type(p) ~= "string" or p == "" then
+        return ""
+    end
+    if p == "/" then
+        return "/"
+    end
+    return (string.gsub(p, "/+$", ""))
+end
+
+-- Looks up GitInfo for @p cwd, matching exact cache keys first and then the
+-- deepest encompassing worktree root on a directory boundary so subdirectory
+-- panes group cleanly and nested worktrees take precedence over parent repos.
+function M.lookupByCwd(gitCache: { [string]: GitInfo }?, cwd: string?): GitInfo?
+    if not gitCache or type(cwd) ~= "string" or cwd == "" then
+        return nil
+    end
+    local direct = gitCache[cwd]
+    if direct then
+        return direct
+    end
+    local cleanCwd = cleanPath(cwd)
+    if cleanCwd ~= cwd and gitCache[cleanCwd] then
+        return gitCache[cleanCwd]
+    end
+    local best: GitInfo? = nil
+    local bestLen = -1
+    for _, info in pairs(gitCache) do
+        if info and info.is_repo and info.wt_root ~= "" then
+            local wt = cleanPath(info.wt_root)
+            local matched = false
+            if wt == "/" then
+                matched = string.sub(cleanCwd, 1, 1) == "/"
+            elseif wt ~= "" then
+                matched = cleanCwd == wt or string.sub(cleanCwd, 1, #wt + 1) == wt .. "/"
+            end
+            if matched then
+                if #wt > bestLen or (#wt == bestLen and best ~= nil and (info.tick or 0) > (best.tick or 0)) then
+                    best = info
+                    bestLen = #wt
+                end
+            end
+        end
+    end
+    return best
+end
+
 function M.emptyGitInfo(tick: number): GitInfo
     return {
         is_repo = false,
@@ -211,8 +259,8 @@ function M.parseGitProbe(stdout: string?, tick: number): GitInfo
     return info
 end
 
-function M.parseGhProbe(stdout: string?, tick: number): PrInfo
-    local info: PrInfo = {
+local function emptyPrInfo(tick: number): PrInfo
+    return {
         status = "unavailable",
         number = nil,
         state = "",
@@ -231,49 +279,84 @@ function M.parseGhProbe(stdout: string?, tick: number): PrInfo
         reason = "",
         tick = tick,
     }
+end
+
+local function applyGhLine(info: PrInfo, line: string): boolean
+    local f = splitTabs(line)
+    local tag = f[1]
+    if tag == "NOGH" then
+        info.status = "nogh"
+        info.reason = "gh CLI not installed"
+        return true
+    elseif tag == "NOPR" then
+        info.status = "nopr"
+        return true
+    elseif tag == "UNAVAILABLE" then
+        info.status = "unavailable"
+        info.reason = st.cleanText(f[2] or "gh unavailable", 128)
+        return true
+    elseif tag == "PR" then
+        info.status = "ok"
+        info.number = tonumber(f[2] or "")
+        info.state = st.cleanText(f[3] or "OPEN", 24)
+        info.draft = f[4] == "1"
+        info.review = st.cleanText(f[5] or "", 32)
+        info.mergeable = st.cleanText(f[6] or "", 32)
+        info.url = f[7] or ""
+        info.title = st.cleanText(f[8] or "", 160)
+    elseif tag == "COUNTS" then
+        info.pass = num(f[2])
+        info.fail = num(f[3])
+        info.pending = num(f[4])
+        info.skip = num(f[5])
+        info.reviews = num(f[6])
+        info.comments = num(f[7])
+    elseif tag == "CHK" and #f >= 4 then
+        table.insert(info.checks, {
+            bucket = f[2],
+            name = st.cleanText(f[3], 96),
+            url = f[4] or "",
+            workflow = st.cleanText(f[5] or "", 48),
+        })
+    end
+    return false
+end
+
+function M.parseGhProbe(stdout: string?, tick: number): PrInfo
+    local info = emptyPrInfo(tick)
     if type(stdout) ~= "string" or stdout == "" then
         return info
     end
     for line in string.gmatch(stdout, "[^\r\n]+") do
-        local f = splitTabs(line)
-        local tag = f[1]
-        if tag == "NOGH" then
-            info.status = "nogh"
-            info.reason = "gh CLI not installed"
+        if applyGhLine(info, line) then
             return info
-        elseif tag == "NOPR" then
-            info.status = "nopr"
-            return info
-        elseif tag == "UNAVAILABLE" then
-            info.status = "unavailable"
-            info.reason = st.cleanText(f[2] or "gh unavailable", 128)
-            return info
-        elseif tag == "PR" then
-            info.status = "ok"
-            info.number = tonumber(f[2] or "")
-            info.state = st.cleanText(f[3] or "OPEN", 24)
-            info.draft = f[4] == "1"
-            info.review = st.cleanText(f[5] or "", 32)
-            info.mergeable = st.cleanText(f[6] or "", 32)
-            info.url = f[7] or ""
-            info.title = st.cleanText(f[8] or "", 160)
-        elseif tag == "COUNTS" then
-            info.pass = num(f[2])
-            info.fail = num(f[3])
-            info.pending = num(f[4])
-            info.skip = num(f[5])
-            info.reviews = num(f[6])
-            info.comments = num(f[7])
-        elseif tag == "CHK" and #f >= 4 then
-            table.insert(info.checks, {
-                bucket = f[2],
-                name = st.cleanText(f[3], 96),
-                url = f[4] or "",
-                workflow = st.cleanText(f[5] or "", 48),
-            })
         end
     end
     return info
+end
+
+-- Parses the multi-item output of `gh_probe.py batch-status`: each item starts
+-- with `ITEM\t<key>` followed by standard PR/COUNTS/CHK/NOPR/NOGH/UNAVAILABLE lines.
+function M.parseGhBatchProbe(stdout: string?, tick: number): { [string]: PrInfo }
+    local out: { [string]: PrInfo } = {}
+    if type(stdout) ~= "string" or stdout == "" then
+        return out
+    end
+    local curKey: string? = nil
+    local curInfo: PrInfo? = nil
+    local curDone = false
+    for line in string.gmatch(stdout, "[^\r\n]+") do
+        local f = splitTabs(line)
+        if f[1] == "ITEM" and f[2] and f[2] ~= "" then
+            curKey = f[2]
+            curInfo = emptyPrInfo(tick)
+            out[curKey] = curInfo
+            curDone = false
+        elseif curInfo and not curDone then
+            curDone = applyGhLine(curInfo, line)
+        end
+    end
+    return out
 end
 
 function M.parseDiffResult(raw: string?): DiffActionResult?
@@ -327,6 +410,14 @@ function M.ghStatusEffect(ghProbeScript: string, cwd: string, branch: string?): 
         table.insert(argv, branch)
     end
     return afterglow.exec("gh-status", argv, { timeout_ms = 15000, max_bytes = 32768 })
+end
+
+function M.ghBatchStatusEffect(
+    ghProbeScript: string,
+    targets: { { key: string, cwd: string, branch: string } }
+): any
+    local argv = { "python3", "-I", ghProbeScript, "batch-status", "--targets", json.encode(targets) }
+    return afterglow.exec("gh-batch", argv, { timeout_ms = 20000, max_bytes = 262144 })
 end
 
 local function execMessage(err: any?, res: any?, fallback: string): string

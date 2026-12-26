@@ -4,6 +4,7 @@
 -- Mission Control Fleet Deck overlay, unified panel provider polling, and
 -- task queue auto-spawn dispatcher.
 local st = require("state")
+local gitMod = require("git")
 local extMod = require("external")
 local spawnMod = require("spawn")
 local reqMod = require("requests")
@@ -38,6 +39,8 @@ export type PendingWorker = {
 export type DeckView = {
     pane_id: number,
     tab: boolean,
+    -- The window where this view was opened (for per-window pending tab guards).
+    window_id: number?,
     -- The time that the view started.
     since: number,
 }
@@ -91,7 +94,71 @@ function M.new(): DeckState
     }
 end
 
-function M.pruneWindows(ds: DeckState, liveWin: { [number]: boolean })
+function M.isDashboardPane(ds: DeckState, paneId: number?): boolean
+    if not paneId then
+        return false
+    end
+    for _, id in pairs(ds.dashboard_tab) do
+        if id == paneId then
+            return true
+        end
+    end
+    for _, view in pairs(ds.views) do
+        if view.tab and view.pane_id == paneId then
+            return true
+        end
+    end
+    return false
+end
+
+function M.dashboardIds(ds: DeckState): { [number]: boolean }
+    local ids: { [number]: boolean } = {}
+    for _, id in pairs(ds.dashboard_tab) do
+        ids[id] = true
+    end
+    for _, view in pairs(ds.views) do
+        if view.tab and view.pane_id > 0 then
+            ids[view.pane_id] = true
+        end
+    end
+    return ids
+end
+
+-- Reconciles dashboard tab ownership against live panes: clears dead panes and
+-- migrates a dashboard tab when the user moves it to another window.
+function M.syncDashboardTabs(ds: DeckState, terminal: any)
+    local byId: { [number]: any } = {}
+    for _, pane in ipairs((terminal and terminal.panes) or {}) do
+        byId[pane.id] = pane
+    end
+    local nextTabs: { [number]: number } = {}
+    for winId, paneId in pairs(ds.dashboard_tab) do
+        local pane = byId[paneId]
+        if pane then
+            if pane.window == winId then
+                nextTabs[winId] = paneId
+            elseif pane.window and not nextTabs[pane.window] then
+                nextTabs[pane.window] = paneId
+            end
+        end
+    end
+    for token, view in pairs(ds.views) do
+        if view.pane_id > 0 then
+            local pane = byId[view.pane_id]
+            if not pane then
+                ds.views[token] = nil
+            else
+                view.window_id = pane.window
+                if view.tab and pane.window and not nextTabs[pane.window] then
+                    nextTabs[pane.window] = view.pane_id
+                end
+            end
+        end
+    end
+    ds.dashboard_tab = nextTabs
+end
+
+function M.pruneWindows(ds: DeckState, liveWin: { [number]: boolean }, livePane: { [number]: boolean }?)
     for wid in pairs(ds.tab_scroll) do
         if not liveWin[wid] then
             ds.tab_scroll[wid] = nil
@@ -105,6 +172,18 @@ function M.pruneWindows(ds: DeckState, liveWin: { [number]: boolean })
     for wid in pairs(ds.sidebar_width) do
         if not liveWin[wid] then
             ds.sidebar_width[wid] = nil
+        end
+    end
+    for wid, pid in pairs(ds.dashboard_tab) do
+        if not liveWin[wid] or (livePane and not livePane[pid]) then
+            ds.dashboard_tab[wid] = nil
+        end
+    end
+    if livePane then
+        for token, view in pairs(ds.views) do
+            if view.pane_id > 0 and not livePane[view.pane_id] then
+                ds.views[token] = nil
+            end
         end
     end
 end
@@ -672,7 +751,7 @@ local function agentEntry(ctx: any, pane: any, meta: st.PaneMeta?, terminal: any
     end
     entry.subagents = subs
 
-    local g = pane.cwd and ctx.gitCache[pane.cwd] or nil
+    local g = gitMod.lookupByCwd(ctx.gitCache, pane.cwd)
     if g and g.is_repo then
         local files = {}
         for _, f in ipairs(g.files or {}) do
@@ -738,12 +817,19 @@ local function agentsSnapshot(ctx: any, terminal: any, openReqs: { reqMod.Reques
     for _, req in ipairs(openReqs) do
         firstReq[req.pane_id] = firstReq[req.pane_id] or req
     end
+    local ds: DeckState = ctx.ds
     local agents = {}
     for _, p in ipairs(terminal.panes or {}) do
         if #agents >= MaxAgents then
             break
         end
+        if M.isDashboardPane(ds, p.id) then
+            continue
+        end
         local meta: st.PaneMeta? = ctx.panesMeta[p.id]
+        if meta and meta.liveness == "gone" then
+            continue
+        end
         local shows = firstReq[p.id] ~= nil
             or st.paneState(p, meta) ~= "idle"
             or (meta ~= nil and (meta.agent ~= "" or #meta.subagent_order > 0))
@@ -791,7 +877,7 @@ local function buildSnapshot(ctx: any, pane: any, terminal: any): { [string]: an
         })
     end
 
-    local g = pane and pane.cwd and ctx.gitCache[pane.cwd] or nil
+    local g = pane and gitMod.lookupByCwd(ctx.gitCache, pane.cwd) or nil
     local pr = ctx.lookupPr(g)
     local gitSnap = nil
     if g and g.is_repo then
@@ -997,7 +1083,7 @@ local function perform(ctx: any, out: { any }, livePane: any, fresh: any, act: a
         ctx.runDiff(out, actPane, fresh, nil, fileArg)
     elseif act.action == "open_pr" and actPane and actPane.cwd then
         showActPane()
-        local gNow = ctx.gitCache[actPane.cwd]
+        local gNow = gitMod.lookupByCwd(ctx.gitCache, actPane.cwd)
         local cwd = (gNow and gNow.wt_root ~= "" and gNow.wt_root) or actPane.cwd
         ctx.runOpenOrCreatePr(out, actPane, cwd, ctx.lookupPr(gNow))
     elseif act.action == "attach_mux" and type(act.session) == "string" and act.session ~= "" then
@@ -1127,7 +1213,7 @@ local function runOnce(ctx: any, out: { any }, pane: any, terminal: any, initial
         env = env,
     }
     local overlay = afterglow.overlay(pane, argv, spec)
-    ds.views[token] = { pane_id = pane.id, tab = false, since = ctx.tick() }
+    ds.views[token] = { pane_id = pane.id, tab = false, window_id = pane.window, since = ctx.tick() }
     local data, err, fresh = ctx.awaitFresh(overlay, terminal)
     ds.views[token] = nil
     local livePane = (pane and afterglow.panes(fresh, "pane", pane.id)[1])
@@ -1160,81 +1246,90 @@ end
 -- Opens the interactive Fleet Deck overlay on @p initialTab and executes the
 -- host action that it returns. After an answer in the dashboard, the overlay
 -- opens again on the view that the answer left.
-function M.run(ctx: any, out: { any }, pane: any, terminal: any, initialTab: string?): string?
+-- Returns (problem, freshTerminal) so callers always redraw against the latest state.
+function M.run(ctx: any, out: { any }, pane: any, terminal: any, initialTab: string?): (string?, any?)
     local scriptPath = ctx.script_path
     if not scriptPath or scriptPath == "" then
         local msg = "Fleet Deck asset is not configured"
         ctx.add(out, afterglow.notify("Agent Fleet", msg, pane))
-        return msg
+        return msg, terminal
     end
     local target = pane
     local resume: any? = nil
     for _ = 1, MaxReopens do
         local problem, again, fresh = runOnce(ctx, out, target, terminal, initialTab, resume)
         if not again then
-            return problem
+            return problem, fresh
         end
         resume = again
         terminal = fresh
         target = afterglow.panes(fresh, "pane", target.id)[1]
         if not target then
-            return nil
+            return nil, fresh
         end
     end
     ctx.refresh(out, terminal)
-    return nil
+    return nil, terminal
 end
 
 -- Shows the dashboard tab of the window of @p pane: the Fleet Deck in a tab of
 -- its own, first in the window. Opens the tab when the window has none.
--- Returns the problem, if any.
-function M.openTab(ctx: any, out: { any }, pane: any, terminal: any): string?
+-- Returns (problem, freshTerminal) so callers always redraw against the latest state.
+function M.openTab(ctx: any, out: { any }, pane: any, terminal: any): (string?, any?)
     local ds: DeckState = ctx.ds
     if not ctx.script_path or ctx.script_path == "" then
         local msg = "Fleet Deck asset is not configured"
         ctx.add(out, afterglow.notify("Agent Fleet", msg, pane))
-        return msg
+        return msg, terminal
     end
     local winId = pane.window
     local shown = M.dashboardPane(ds, terminal, winId)
     if shown then
         ctx.add(out, afterglow.focus(shown))
-        return nil
+        return nil, terminal
     end
     local now: number = ctx.tick()
     for pending, view in pairs(ds.views) do
         if view.tab and view.pane_id == 0 then
-            if now - view.since < TabOpenSeconds then
-                -- A tab opens now: a second press opens no second tab.
-                return nil
+            if now - view.since >= TabOpenSeconds then
+                -- The run that opened this tab ended before the tab showed.
+                ds.views[pending] = nil
+            elseif view.window_id == winId then
+                -- A tab opens now in this window: a second press opens no second tab.
+                return nil, terminal
             end
-            -- The run that opened this tab ended before the tab showed.
-            ds.views[pending] = nil
         end
     end
     local token = newToken(ds, ctx)
-    local view: DeckView = { pane_id = 0, tab = true, since = now }
+    local view: DeckView = { pane_id = 0, tab = true, window_id = winId, since = now }
     ds.views[token] = view
     -- The tab reads its first snapshot with its token: its environment holds no data of the fleet.
     local cwd = type(pane.cwd) == "string" and pane.cwd ~= "" and pane.cwd or nil
     local created, err, fresh = ctx.awaitFresh(afterglow.new_tab(pane, cwd, viewArgv(ctx, "fleet", true), {
         env = { AFTERGLOW_DECK_TOKEN = token },
     }), terminal)
+    local latestTerm = fresh or terminal
     if not created or not created.pane_id then
         ds.views[token] = nil
         local msg = "The fleet dashboard did not open: " .. ((err and (err.message or err.code)) or "error")
         ctx.add(out, afterglow.notify("Agent Fleet", msg, pane))
-        return msg
+        return msg, latestTerm
     end
+    local tabPane = afterglow.panes(latestTerm, "pane", created.pane_id)[1]
+    local actualWin = (tabPane and tabPane.window) or winId
     view.pane_id = created.pane_id
-    ds.dashboard_tab[winId] = created.pane_id
-    local tabPane = afterglow.panes(fresh, "pane", created.pane_id)[1]
+    view.window_id = actualWin
+    if ds.views[token] ~= view then
+        -- Re-register the view if a slow new_tab caused the pending slot to expire.
+        ds.views[token] = view
+    end
+    ds.dashboard_tab[actualWin] = created.pane_id
     if tabPane then
         ctx.add(out, afterglow.set_title(tabPane, ctx.dashboard_title))
         ctx.add(out, afterglow.move_tab(tabPane, 0))
     end
-    ctx.refresh(out, fresh)
-    return nil
+    ctx.refresh(out, latestTerm)
+    return nil, latestTerm
 end
 
 -- The command `act`: executes the host action that a dashboard tab sends on
