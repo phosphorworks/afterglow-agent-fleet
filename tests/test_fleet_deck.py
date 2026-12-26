@@ -1407,6 +1407,279 @@ class FleetDashboardTest(unittest.TestCase):
         self.assertIn("function M.syncDashboardTabs", deck_src)
         self.assertIn("function M.dashboardIds", deck_src)
 
+    def test_ops_renders_live_remote_slots_occupancy_waiters_and_filter_across_widths(self):
+        snap = {
+            "panel": {
+                "slots": [{"slot": 1, "state": "free", "holder": ""}],
+                "systems": [
+                    {
+                        "name": "gpu-node",
+                        "host": "192.0.2.10",
+                        "kind": "gpu-builder",
+                        "arch": "x86_64",
+                        "gpu": "RTX GPU",
+                        "slots": 2,
+                        "tags": ["linux", "cuda"],
+                        "status": "online",
+                        "notes": "Remote GPU builder",
+                    },
+                    {
+                        "name": "idle-box",
+                        "host": "192.0.2.11",
+                        "kind": "server",
+                        "arch": "x86_64",
+                        "slots": 2,
+                        "tags": ["linux"],
+                        "status": "online",
+                    },
+                    {
+                        "name": "down-box",
+                        "host": "192.0.2.12",
+                        "kind": "desktop",
+                        "arch": "x86_64",
+                        "slots": 1,
+                        "tags": ["linux"],
+                        "status": "online",
+                    },
+                    {
+                        "name": "notool-box",
+                        "host": "192.0.2.13",
+                        "kind": "laptop",
+                        "arch": "aarch64",
+                        "slots": 1,
+                        "tags": ["linux"],
+                        "status": "online",
+                    },
+                ],
+            },
+            "remote_slots": {
+                "gpu-node": {
+                    "reachable": True,
+                    "missing_tool": False,
+                    "slots": [
+                        {
+                            "slot": 1,
+                            "state": "held",
+                            "holder": "worker-alpha \x1b[31m東京\x1b[0m",
+                            "since": 1700000000,
+                            "command": ["cmake", "--build", "--preset", "dev", "-j8"],
+                            "cwd": "/work/repo",
+                        },
+                        {"slot": 2, "state": "free"},
+                    ],
+                    "waiters": [
+                        {"holder": "worker-beta", "since": 1700000010, "command": ["ctest", "--test-dir", "build"]},
+                    ],
+                    "held": 1,
+                    "total": 2,
+                    "waiting": 1,
+                    "checked_at": 1700000020,
+                    "error": "",
+                },
+                "idle-box": {
+                    "reachable": True,
+                    "missing_tool": False,
+                    "slots": [
+                        {"slot": 1, "state": "free"},
+                        {"slot": 2, "state": "free"},
+                    ],
+                    "waiters": [],
+                    "held": 0,
+                    "total": 2,
+                    "waiting": 0,
+                    "checked_at": 1700000020,
+                    "error": "",
+                },
+                "down-box": {
+                    "reachable": False,
+                    "error": "timeout",
+                    "checked_at": 1700000020,
+                },
+                "notool-box": {
+                    "reachable": True,
+                    "missing_tool": True,
+                    "slots": [],
+                    "waiters": [],
+                    "held": 0,
+                    "total": 0,
+                    "waiting": 0,
+                    "checked_at": 1700000020,
+                    "error": "",
+                },
+            },
+        }
+        for cols in (56, 100, 200):
+            state = fleet_deck.DeckState(snap, initial_tab="ops")
+            lines = fleet_deck.render_lines(state, cols, 36, ansi=False)
+            self.assertEqual(len(lines), 36, cols)
+            for line in lines:
+                self.assertEqual(fleet_deck.display_width(line), cols, (cols, line))
+                self.assertNotIn("\x1b", line)
+                self.assertNotIn("[31m", line)
+            rendered = "\n".join(lines)
+            for expected in (
+                "1/2 busy",
+                "+1 wait",
+                "[1] ● worker-alpha",
+                "[2] ○ free",
+                "waiters: 1 (worker-beta)",
+                "0/2 free",
+                "unreachable",
+                "no run-slot",
+            ):
+                self.assertIn(expected, rendered, (cols, expected))
+            if cols >= 100:
+                self.assertIn("cmake --build --preset dev -j8", rendered)
+
+        # Verify ANSI badge colors: amber for busy/wait, green for free, red for unreachable, muted for missing_tool.
+        ansi_out = "\n".join(fleet_deck.render_lines(fleet_deck.DeckState(snap, initial_tab="ops"), 120, 36, ansi=True))
+        self.assertIn(fleet_deck.FG_AMBER + fleet_deck.C_BOLD + "1/2 busy", ansi_out)
+        self.assertIn(fleet_deck.FG_AMBER + fleet_deck.C_BOLD + " +1 wait", ansi_out)
+        self.assertIn(fleet_deck.FG_GREEN + fleet_deck.C_BOLD + "0/2 free", ansi_out)
+        self.assertIn(fleet_deck.FG_RED + "unreachable ", ansi_out)
+        self.assertIn(fleet_deck.FG_MUTED + "no run-slot ", ansi_out)
+
+        # Fallback to panel.remote_slots when snapshot.remote_slots is absent.
+        panel_only = {"panel": dict(snap["panel"], remote_slots=snap["remote_slots"])}
+        panel_rendered = "\n".join(fleet_deck.render_lines(fleet_deck.DeckState(panel_only, initial_tab="ops"), 100, 36, ansi=False))
+        self.assertIn("1/2 busy", panel_rendered)
+        self.assertIn("worker-alpha", panel_rendered)
+
+        # `/` filter matches remote slot holder, command, waiter holder, unreachable, and no run-slot.
+        for query, expected_name in (
+            ("worker-alpha", "gpu-node"),
+            ("cmake --build", "gpu-node"),
+            ("worker-beta", "gpu-node"),
+            ("ctest", "gpu-node"),
+            ("unreachable", "down-box"),
+            ("no run-slot", "notool-box"),
+        ):
+            st = fleet_deck.DeckState(snap, initial_tab="ops")
+            st.filter_text = query
+            matched = [it["name"] for it in st.ops_items() if it["kind"] == "system"]
+            self.assertEqual(matched, [expected_name], query)
+
+    def test_remote_slots_luau_contract_and_local_limits(self):
+        manifest = json.loads((ROOT / "package.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["assets"].get("remote_slots_probe"), "tools/remote_slots_probe.py")
+        self.assertTrue((ROOT / "tools" / "remote_slots_probe.py").is_file())
+        self.assertEqual(manifest["config"].get("remote_slots_poll_seconds"), 20)
+
+        deck_src = (ROOT / "deck.luau").read_text(encoding="utf-8")
+        init_src = (ROOT / "init.luau").read_text(encoding="utf-8")
+        deck_locals = [ln for ln in deck_src.splitlines() if re.match(r"^local\b", ln)]
+        init_locals = [ln for ln in init_src.splitlines() if re.match(r"^local\b", ln)]
+        self.assertLess(len(deck_locals), 180, f"deck.luau has {len(deck_locals)} top-level locals")
+        self.assertLess(len(init_locals), 180, f"init.luau has {len(init_locals)} top-level locals")
+
+        self.assertIn("MaxArgBytes = 3800", deck_src)
+        self.assertIn("MinPollSeconds = 5", deck_src)
+        self.assertIn("function RemoteSlots.cleanTrim(", deck_src)
+        self.assertIn("function RemoteSlots.eligibleNames(", deck_src)
+        self.assertIn('afterglow.cancel("remote-slots-probe")', deck_src)
+        self.assertIn("remote_slots_backoff_until", deck_src)
+        self.assertIn("function M.maybeRunRemoteSlotsProbe(", deck_src)
+        self.assertIn("function M.handleRemoteSlotsOutput(", deck_src)
+        self.assertIn('"remote-slots-probe"', deck_src)
+        self.assertIn("timeout_ms = 8000", deck_src)
+        self.assertIn("max_bytes = 65536", deck_src)
+        self.assertIn("remote_slots = ds.remote_slots", deck_src)
+        self.assertIn("remote_slots = panel.remote_slots", deck_src)
+
+        self.assertIn("remote_slots_poll_seconds = 20", init_src)
+        self.assertIn("remote_slots_poll_seconds = { 0, 300 }", init_src)
+        self.assertIn("if out.remote_slots_poll_seconds > 0 and out.remote_slots_poll_seconds < 5 then", init_src)
+        self.assertIn("deckMod.maybeRunRemoteSlotsProbe(", init_src)
+        self.assertIn('elseif id == "remote-slots-probe" then', init_src)
+        self.assertIn("deckMod.handleRemoteSlotsOutput(ds, ev, config, tick)\n        return nil", init_src)
+
+    def test_ops_malformed_remote_slots_and_tall_system_header_visibility(self):
+        # Malformed remote_slots entries (missing bool reachable, string "false", non-dict, huge/NaN/Inf/negative ints).
+        self.assertIsNone(fleet_deck._parse_remote_slots(None))
+        self.assertIsNone(fleet_deck._parse_remote_slots("bad"))
+        self.assertIsNone(fleet_deck._parse_remote_slots({}))
+        self.assertIsNone(fleet_deck._parse_remote_slots({"reachable": "false"}))
+        self.assertIsNone(fleet_deck._parse_remote_slots({"reachable": 1}))
+
+        huge = 10**400
+        parsed_bad = fleet_deck._parse_remote_slots(
+            {
+                "reachable": True,
+                "missing_tool": "true",  # non-bool string must NOT be treated as True
+                "slots": [
+                    "not-a-dict",
+                    {"slot": True, "state": "held", "holder": "h1", "since": float("nan")},
+                    {"slot": huge, "state": "free"},
+                    {"slot": -5, "state": "held", "holder": "h3", "command": ["cmd", 42]},
+                ],
+                "waiters": ["bad", {"holder": "w1", "since": float("inf")}],
+                "held": True,
+                "total": huge,
+                "waiting": -9,
+            }
+        )
+        self.assertIsNotNone(parsed_bad)
+        self.assertFalse(parsed_bad["missing_tool"])
+        self.assertEqual([s["slot"] for s in parsed_bad["slots"]], [2, 3, 4])
+        self.assertEqual(parsed_bad["held"], 2)
+        self.assertEqual(parsed_bad["total"], 3)
+        self.assertEqual(parsed_bad["waiting"], 0)
+
+        # Short frame (rows=12 -> 7 scrollable rows) with a tall system (6 live slots + metadata = 9 rows):
+        # selecting that system must keep its header/name row visible at the top of the viewport.
+        tall_snap = {
+            "panel": {
+                "slots": [{"slot": 1, "state": "free", "holder": ""}],
+                "systems": [
+                    {
+                        "name": "small-node",
+                        "host": "192.0.2.10",
+                        "kind": "server",
+                        "slots": 1,
+                        "status": "online",
+                    },
+                    {
+                        "name": "tall-gpu-node",
+                        "host": "192.0.2.20",
+                        "kind": "gpu-builder",
+                        "arch": "x86_64",
+                        "gpu": "RTX GPU",
+                        "slots": 6,
+                        "tags": ["linux", "cuda"],
+                        "status": "online",
+                        "notes": "Six-slot remote builder",
+                    },
+                ],
+            },
+            "remote_slots": {
+                "small-node": {"reachable": "false"},  # ignored because reachable is not bool
+                "tall-gpu-node": {
+                    "reachable": True,
+                    "missing_tool": False,
+                    "slots": [
+                        {"slot": i, "state": "held", "holder": f"job-{i}", "command": ["ninja", f"t{i}"]}
+                        for i in range(1, 7)
+                    ],
+                    "waiters": [{"holder": "wait-1"}],
+                    "held": 6,
+                    "total": 6,
+                    "waiting": 1,
+                },
+            },
+        }
+        state = fleet_deck.DeckState(tall_snap, initial_tab="ops")
+        # Move cursor: slot 1 -> small-node -> tall-gpu-node.
+        state.handle_key("j")
+        state.handle_key("j")
+        lines = fleet_deck.render_lines(state, 80, 12, ansi=False)
+        self.assertEqual(len(lines), 12)
+        for line in lines:
+            self.assertEqual(fleet_deck.display_width(line), 80, line)
+        rendered = "\n".join(lines)
+        self.assertIn("tall-gpu-node", rendered)
+        self.assertIn("6/6 busy", rendered)
+        self.assertNotIn("unreachable", rendered)
+
 
 class InstallHooksTest(unittest.TestCase):
     def test_install_and_uninstall_wrappers(self):

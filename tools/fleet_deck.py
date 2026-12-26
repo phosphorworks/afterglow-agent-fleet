@@ -254,6 +254,67 @@ def _bot_pacing(bot):
     return level, badge, reason, color
 
 
+def _parse_remote_slots(raw):
+    if not isinstance(raw, dict) or not isinstance(raw.get("reachable"), bool):
+        return None
+    reachable = raw["reachable"]
+    missing_tool = raw.get("missing_tool") is True
+    error = _clean_str(raw.get("error"))
+    slots = []
+    for idx, sl in enumerate(safe_list(raw.get("slots"))[:64], start=1):
+        if not isinstance(sl, dict):
+            continue
+        raw_slot_num = safe_int(sl.get("slot"), 0)
+        slot_num = raw_slot_num if 1 <= raw_slot_num <= 1024 else idx
+        raw_state = _clean_str(sl.get("state")).lower()
+        if raw_state not in ("free", "held", "unknown"):
+            raw_state = "held" if bool(sl.get("held")) else "free"
+        raw_cmd = sl.get("command")
+        if isinstance(raw_cmd, list):
+            cmd = " ".join(p for p in (_clean_str(a) for a in raw_cmd[:12]) if p)
+        else:
+            cmd = _clean_str(raw_cmd)
+        slots.append(
+            {
+                "slot": slot_num,
+                "state": raw_state,
+                "holder": _clean_str(sl.get("holder")),
+                "command": cmd,
+                "cwd": _clean_str(sl.get("cwd")),
+                "since": max(0, safe_int(sl.get("since"), 0)),
+            }
+        )
+    waiters = []
+    for w in safe_list(raw.get("waiters"))[:32]:
+        if not isinstance(w, dict):
+            continue
+        raw_cmd = w.get("command")
+        if isinstance(raw_cmd, list):
+            cmd = " ".join(p for p in (_clean_str(a) for a in raw_cmd[:12]) if p)
+        else:
+            cmd = _clean_str(raw_cmd)
+        waiters.append(
+            {
+                "holder": _clean_str(w.get("holder")),
+                "command": cmd,
+                "since": max(0, safe_int(w.get("since"), 0)),
+            }
+        )
+    held = max(0, min(10000, safe_int(raw.get("held"), sum(1 for s in slots if s["state"] != "free"))))
+    waiting = max(0, min(10000, safe_int(raw.get("waiting"), len(waiters))))
+    total = max(held, len(slots), max(0, min(10000, safe_int(raw.get("total"), len(slots)))))
+    return {
+        "reachable": reachable,
+        "missing_tool": missing_tool,
+        "error": error,
+        "slots": slots,
+        "waiters": waiters,
+        "held": held,
+        "total": total,
+        "waiting": waiting,
+    }
+
+
 def _parse_system(raw):
     if not isinstance(raw, dict):
         return None
@@ -1006,10 +1067,26 @@ class DeckState:
             if filter_match(self.filter_text, entry["title"], entry["detail"]):
                 items.append(entry)
 
+        remote_slots_map = dict(safe_dict(self.panel.get("remote_slots")))
+        remote_slots_map.update(safe_dict(self.snapshot.get("remote_slots")))
+
         for raw_sys in safe_list(self.panel.get("systems")):
             entry = _parse_system(raw_sys)
             if entry is None:
                 continue
+            live = _parse_remote_slots(remote_slots_map.get(entry["name"]))
+            entry["remote_slots"] = live
+            live_fields = []
+            if live is not None:
+                if not live["reachable"]:
+                    live_fields.extend(["unreachable", live["error"]])
+                elif live["missing_tool"]:
+                    live_fields.append("no run-slot")
+                else:
+                    for sl in live["slots"]:
+                        live_fields.extend([sl["holder"], sl["command"], sl["state"]])
+                    for w in live["waiters"]:
+                        live_fields.extend([w["holder"], w["command"]])
             if filter_match(
                 self.filter_text,
                 entry["name"],
@@ -1020,6 +1097,7 @@ class DeckState:
                 " ".join(f"#{t}" for t in entry["tags"]),
                 entry["state"],
                 entry["notes"],
+                *live_fields,
             ):
                 items.append(entry)
         return items
@@ -1602,7 +1680,25 @@ def _render_system_rows(item, is_sel, cols, sty):
     left1 = [(mark_col, mark), (st_col + C_BOLD, f"{icon} "), (name_col, item["name"])]
     if specs:
         left1.append((FG_MUTED, "  " + " · ".join(specs)))
-    right1 = [(st_col + C_BOLD, badge_text)]
+    right1 = []
+    live = item.get("remote_slots")
+    if isinstance(live, dict):
+        if not live["reachable"]:
+            right1.append((FG_RED, "unreachable "))
+        elif live["missing_tool"]:
+            right1.append((FG_MUTED, "no run-slot "))
+        else:
+            held = live["held"]
+            total = live["total"]
+            waiting = live["waiting"]
+            if held > 0:
+                right1.append((FG_AMBER + C_BOLD, f"{held}/{total} busy"))
+            else:
+                right1.append((FG_GREEN + C_BOLD, f"0/{total} free"))
+            if waiting > 0:
+                right1.append((FG_AMBER + C_BOLD, f" +{waiting} wait"))
+            right1.append((FG_SUBTLE, " "))
+    right1.append((st_col + C_BOLD, badge_text))
     out = [_row(sty, bg, left1, right1, cols)]
 
     hw_parts = []
@@ -1624,6 +1720,38 @@ def _render_system_rows(item, is_sel, cols, sty):
     if item["notes"]:
         note_col = FG_MUTED + C_ITALIC if offline else FG_MUTED
         out.append(_row(sty, bg, [(mark_col, indent), (note_col, item["notes"])], [], cols))
+
+    if isinstance(live, dict) and live["reachable"] and not live["missing_tool"]:
+        for sl in live["slots"]:
+            slot_num = sl["slot"]
+            if sl["state"] == "free":
+                slot_parts = [
+                    (mark_col, indent),
+                    (FG_SUBTLE, f"[{slot_num}] "),
+                    (FG_GREEN, "○ "),
+                    (FG_MUTED, "free"),
+                ]
+            else:
+                holder = sl["holder"] or ("unknown" if sl["state"] == "unknown" else "held")
+                slot_parts = [
+                    (mark_col, indent),
+                    (FG_SUBTLE, f"[{slot_num}] "),
+                    (FG_AMBER + C_BOLD, "● "),
+                    (FG_TEXT, holder),
+                ]
+                if sl["command"]:
+                    slot_parts.append((FG_SUBTLE, " · "))
+                    slot_parts.append((FG_MUTED, sl["command"]))
+            out.append(_row(sty, bg, slot_parts, [], cols))
+        if live["waiters"] or live["waiting"] > 0:
+            holders = [w["holder"] or "unknown" for w in live["waiters"]]
+            if holders:
+                shown = ", ".join(holders[:6])
+                extra = f", +{len(holders) - 6}" if len(holders) > 6 else ""
+                wait_text = f"waiters: {live['waiting']} ({shown}{extra})"
+            else:
+                wait_text = f"waiters: {live['waiting']}"
+            out.append(_row(sty, bg, [(mark_col, indent), (FG_AMBER, wait_text)], [], cols))
 
     return out
 
@@ -1693,10 +1821,10 @@ def _render_ops(state, cols, budget, sty):
     if first_sys_idx is not None and cur == first_sys_idx and sys_hdr_row is not None:
         top = sys_hdr_row
     scroll = max(0, min(state.scroll["ops"], max(0, len(blocks) - room)))
-    if top < scroll:
-        scroll = top
     if bottom > scroll + room:
         scroll = bottom - room
+    if top < scroll:
+        scroll = top
     state.scroll["ops"] = scroll
     rows_out.extend(blocks[scroll : scroll + room])
     return rows_out

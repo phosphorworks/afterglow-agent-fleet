@@ -30,6 +30,21 @@ local MaxAgentRows = 8
 local MaxReopens = 64
 -- The seconds that a dashboard tab has to show after its launch. A second press in that time opens no second tab.
 local TabOpenSeconds = 10
+local RemoteSlots: { [string]: any } = {
+    MaxArgBytes = 3800,
+    MaxSystems = 8,
+    DefaultPollSeconds = 20,
+    MinPollSeconds = 5,
+    MaxPollSeconds = 300,
+    MaxBackoffSeconds = 600,
+    InflightTimeoutSeconds = 20,
+    AllowedKinds = {
+        ["gpu-builder"] = true,
+        server = true,
+        desktop = true,
+        laptop = true,
+    },
+}
 
 export type PendingWorker = {
     task_id: string,
@@ -91,6 +106,13 @@ export type DeckState = {
     dashboard_tab: { [number]: number },
     -- The number of tokens that this run of the script gave.
     token_serial: number,
+    -- Live read-only SSH build-slot occupancy keyed by registered system name.
+    remote_slots: { [string]: any },
+    remote_slots_inflight: boolean,
+    remote_slots_started: number,
+    last_remote_slots_run: number,
+    remote_slots_failures: number,
+    remote_slots_backoff_until: number,
 }
 
 function M.new(): DeckState
@@ -118,6 +140,12 @@ function M.new(): DeckState
         views = {},
         dashboard_tab = {},
         token_serial = 0,
+        remote_slots = {},
+        remote_slots_inflight = false,
+        remote_slots_started = -999,
+        last_remote_slots_run = -999,
+        remote_slots_failures = 0,
+        remote_slots_backoff_until = -999,
     }
 end
 
@@ -558,12 +586,32 @@ function M.syncConfig(
             add(out, afterglow.cancel("panel-cmd:" .. tostring(ds.panel_serial)))
             jobs.panel = nil
         end
+        if ds.remote_slots_inflight then
+            add(out, afterglow.cancel("remote-slots-probe"))
+        end
+        ds.remote_slots_inflight = false
+        ds.remote_slots_started = -999
+        ds.last_remote_slots_run = -999
+        ds.remote_slots_failures = 0
+        ds.remote_slots_backoff_until = -999
         ds.panel_serial += 1
         ds.panel_cmd_key = nextPanel
         ds.last_panel_run = -999
         if nextPanel == "" then
             ds.panel_data = nil
+            ds.remote_slots = {}
         end
+    end
+    if RemoteSlots.pollInterval(config) <= 0 then
+        if ds.remote_slots_inflight then
+            add(out, afterglow.cancel("remote-slots-probe"))
+        end
+        ds.remote_slots_inflight = false
+        ds.remote_slots_started = -999
+        ds.last_remote_slots_run = -999
+        ds.remote_slots_failures = 0
+        ds.remote_slots_backoff_until = -999
+        ds.remote_slots = {}
     end
     local nextDispatch = argvKey(config.dispatch_command)
     local cancelAuto = not ds.auto_spawn and not ds.dispatch_manual and jobs.dispatch ~= nil
@@ -592,6 +640,12 @@ function M.maybeRunPanel(
     local argv = extMod.argv(config.panel_command)
     if not argv then
         ds.panel_data = nil
+        ds.remote_slots = {}
+        ds.remote_slots_inflight = false
+        ds.remote_slots_started = -999
+        ds.last_remote_slots_run = -999
+        ds.remote_slots_failures = 0
+        ds.remote_slots_backoff_until = -999
         return
     end
     if jobRunning("panel") then
@@ -613,6 +667,264 @@ function M.maybeRunPanel(
     elseif force then
         ds.last_panel_run = -999
     end
+end
+
+function RemoteSlots.cleanTrim(raw: any, maxBytes: number): string
+    if type(raw) ~= "string" then
+        return ""
+    end
+    local cleaned = st.cleanText(raw, maxBytes)
+    return string.match(cleaned, "^%s*(.-)%s*$") or ""
+end
+
+function RemoteSlots.pollInterval(config: { [string]: any }?): number
+    local raw = type(config) == "table" and config.remote_slots_poll_seconds or nil
+    if raw == nil then
+        return RemoteSlots.DefaultPollSeconds
+    end
+    if type(raw) ~= "number" or raw ~= raw or raw == math.huge or raw == -math.huge then
+        return RemoteSlots.DefaultPollSeconds
+    end
+    local n = math.floor(raw)
+    if n <= 0 then
+        return 0
+    end
+    return math.clamp(n, RemoteSlots.MinPollSeconds, RemoteSlots.MaxPollSeconds)
+end
+
+function RemoteSlots.isSafeHost(host: any): boolean
+    if type(host) ~= "string" or #host == 0 or #host > 253 then
+        return false
+    end
+    return string.match(host, "^[A-Za-z0-9][A-Za-z0-9%._:%-]*$") ~= nil
+end
+
+function RemoteSlots.extractTags(rawTags: any): ({ string }, boolean, boolean)
+    local tags: { string } = {}
+    local hasConsole = false
+    local hasSsh = false
+    local function push(raw: any)
+        if #tags >= 16 or type(raw) ~= "string" then
+            return
+        end
+        local t = string.lower(RemoteSlots.cleanTrim(raw, 32))
+        if t == "" then
+            return
+        end
+        if t == "console" then
+            hasConsole = true
+        elseif t == "ssh" then
+            hasSsh = true
+        end
+        table.insert(tags, t)
+    end
+    if type(rawTags) == "table" then
+        for _, item in ipairs(rawTags) do
+            push(item)
+        end
+    elseif type(rawTags) == "string" then
+        for part in string.gmatch(rawTags, "[^,]+") do
+            push(part)
+        end
+    end
+    return tags, hasConsole, hasSsh
+end
+
+function RemoteSlots.parseEligibleSystem(sys: any): ({ [string]: any }?, boolean)
+    if type(sys) ~= "table" then
+        return nil, false
+    end
+    local host = sys.host
+    if not RemoteSlots.isSafeHost(host) then
+        return nil, false
+    end
+    local status = string.lower(RemoteSlots.cleanTrim(sys.status, 32))
+    if status == "offline" then
+        return nil, false
+    end
+    local tags, hasConsole, hasSsh = RemoteSlots.extractTags(sys.tags)
+    if hasConsole then
+        return nil, false
+    end
+    local kind = string.lower(RemoteSlots.cleanTrim(sys.kind, 32))
+    if not RemoteSlots.AllowedKinds[kind] and not hasSsh then
+        return nil, false
+    end
+    local name = RemoteSlots.cleanTrim(sys.name, 128)
+    if name == "" then
+        name = host
+    end
+    local entry: { [string]: any } = {
+        name = name,
+        host = host,
+        kind = kind,
+        status = status,
+    }
+    local slotsNum = tonumber(sys.slots)
+    if slotsNum and slotsNum == slotsNum and slotsNum >= 1 and slotsNum <= 64 and math.floor(slotsNum) == slotsNum then
+        entry.slots = slotsNum
+    end
+    if #tags > 0 then
+        entry.tags = tags
+    end
+    return entry, hasSsh
+end
+
+function RemoteSlots.eligibleNames(panel: any): { [string]: boolean }
+    local names: { [string]: boolean } = {}
+    if type(panel) ~= "table" or type(panel.systems) ~= "table" then
+        return names
+    end
+    for _, sys in ipairs(panel.systems) do
+        local entry = RemoteSlots.parseEligibleSystem(sys)
+        if entry then
+            names[entry.name] = true
+        end
+    end
+    return names
+end
+
+function RemoteSlots.prune(ds: DeckState)
+    local eligible = RemoteSlots.eligibleNames(ds.panel_data)
+    for name in pairs(ds.remote_slots) do
+        if not eligible[name] then
+            ds.remote_slots[name] = nil
+        end
+    end
+end
+
+function RemoteSlots.buildPayload(panel: any): (string?, number)
+    if type(panel) ~= "table" or type(panel.systems) ~= "table" then
+        return nil, 0
+    end
+    local selected: { any } = {}
+    local seen: { [string]: boolean } = {}
+    local encoded: string? = nil
+    for _, sys in ipairs(panel.systems) do
+        if #selected >= RemoteSlots.MaxSystems then
+            break
+        end
+        local entry, hasSsh = RemoteSlots.parseEligibleSystem(sys)
+        if not entry or seen[entry.name] then
+            continue
+        end
+        table.insert(selected, entry)
+        local candidate = json.encode(selected)
+        if #candidate > RemoteSlots.MaxArgBytes then
+            if entry.tags then
+                entry.tags = hasSsh and { "ssh" } or nil
+                candidate = json.encode(selected)
+            end
+            if #candidate > RemoteSlots.MaxArgBytes then
+                table.remove(selected)
+                continue
+            end
+        end
+        seen[entry.name] = true
+        encoded = candidate
+    end
+    if not encoded or #selected == 0 then
+        return nil, 0
+    end
+    return encoded, #selected
+end
+
+function M.maybeRunRemoteSlotsProbe(
+    ds: DeckState,
+    config: { [string]: any },
+    probeScript: string?,
+    addBackground: ({ any }, any) -> boolean,
+    out: { any },
+    now: number,
+    hasRoom: ((string, number?) -> boolean)?,
+    force: boolean?
+): boolean
+    if type(probeScript) ~= "string" or probeScript == "" then
+        return false
+    end
+    local interval = RemoteSlots.pollInterval(config)
+    if interval <= 0 then
+        return false
+    end
+    if ds.remote_slots_inflight and (now - ds.remote_slots_started) > RemoteSlots.InflightTimeoutSeconds then
+        ds.remote_slots_inflight = false
+    end
+    if ds.remote_slots_inflight then
+        if force then
+            ds.last_remote_slots_run = -999
+        end
+        return false
+    end
+    if not force and now < ds.remote_slots_backoff_until then
+        return false
+    end
+    if not force and (now - ds.last_remote_slots_run) < interval then
+        return false
+    end
+    if hasRoom and not hasRoom("exec") then
+        if force then
+            ds.last_remote_slots_run = -999
+        end
+        return false
+    end
+    local payload = RemoteSlots.buildPayload(ds.panel_data)
+    if not payload or #payload > RemoteSlots.MaxArgBytes then
+        return false
+    end
+    local effect = afterglow.exec(
+        "remote-slots-probe",
+        { "python3", "-I", probeScript, "--systems", payload },
+        { timeout_ms = 8000, max_bytes = 65536 }
+    )
+    if addBackground(out, effect) then
+        ds.remote_slots_inflight = true
+        ds.remote_slots_started = now
+        ds.last_remote_slots_run = now
+        return true
+    elseif force then
+        ds.last_remote_slots_run = -999
+    end
+    return false
+end
+
+function M.handleRemoteSlotsOutput(ds: DeckState, ev: any, config: { [string]: any }?, now: number?): boolean
+    ds.remote_slots_inflight = false
+    if config ~= nil and (RemoteSlots.pollInterval(config) <= 0 or extMod.argv(config.panel_command) == nil) then
+        ds.remote_slots = {}
+        ds.remote_slots_failures = 0
+        ds.remote_slots_backoff_until = -999
+        return false
+    end
+    RemoteSlots.prune(ds)
+    local ts = if type(now) == "number" then now else ds.remote_slots_started
+    local function noteFailure(): boolean
+        ds.remote_slots_failures += 1
+        local base = math.max(RemoteSlots.MinPollSeconds, RemoteSlots.pollInterval(config))
+        local delay = math.min(RemoteSlots.MaxBackoffSeconds, base * 2 ^ math.min(ds.remote_slots_failures, 6))
+        ds.remote_slots_backoff_until = ts + delay
+        return false
+    end
+    if type(ev) == "table" and type(ev.error) == "table" and ev.error.code == "cancelled" then
+        return false
+    end
+    if type(ev) ~= "table" or not ev.ok or type(ev.data) ~= "table" or type(ev.data.stdout) ~= "string" then
+        return noteFailure()
+    end
+    local decoded = json.decode(ev.data.stdout)
+    if type(decoded) ~= "table" or type(decoded.systems) ~= "table" then
+        return noteFailure()
+    end
+    ds.remote_slots_failures = 0
+    ds.remote_slots_backoff_until = -999
+    local eligible = RemoteSlots.eligibleNames(ds.panel_data)
+    local nextSlots: { [string]: any } = {}
+    for name, info in pairs(decoded.systems) do
+        if type(name) == "string" and name ~= "" and type(info) == "table" and eligible[name] then
+            nextSlots[name] = info
+        end
+    end
+    ds.remote_slots = nextSlots
+    return true
 end
 
 function M.syncWatch(
@@ -891,6 +1203,7 @@ function M.handlePanelOutput(ds: DeckState, stdout: string?, terminal: any?)
     local decoded = json.decode(stdout)
     if type(decoded) == "table" then
         ds.panel_data = decoded
+        RemoteSlots.prune(ds)
         if type(decoded.settings) == "table" and type(decoded.settings["auto-spawn"]) == "string" then
             ds.auto_spawn = decoded.settings["auto-spawn"] ~= "off"
         end
@@ -1114,6 +1427,7 @@ local function compactPanel(panel: any): any
         waiting = panel.waiting,
         waiters = panel.waiters,
         systems = panel.systems,
+        remote_slots = panel.remote_slots,
         settings = panel.settings,
         counts = panel.counts,
         usage_stop = panel.usage_stop,
@@ -1323,6 +1637,7 @@ local function buildSnapshot(ctx: any, pane: any, terminal: any): { [string]: an
     return {
         agents = agentsSnapshot(ctx, terminal, openReqs),
         panel = compactPanel(ds.panel_data),
+        remote_slots = ds.remote_slots,
         needs = needsSnap,
         git = gitSnap or {},
         pr = prSnap or {},
@@ -1679,6 +1994,10 @@ local function runOnce(ctx: any, out: { any }, pane: any, terminal: any, initial
     if #snapJson > MaxSnapshotBytes then
         -- Stay under OverlaySpec's 64 KiB env limit; fleet_deck.py fetches fresh panel via --panel-cmd.
         snapObj.panel = {}
+        snapJson = json.encode(snapObj)
+    end
+    if #snapJson > MaxSnapshotBytes then
+        snapObj.remote_slots = {}
         snapJson = json.encode(snapObj)
     end
     if #snapJson > MaxSnapshotBytes then
