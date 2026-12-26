@@ -391,6 +391,518 @@ class FleetDeckTest(unittest.TestCase):
         self.assertIn("worker-T-3", proc.stdout)
         self.assertIn("mux:bg-worker", proc.stdout)
 
+    def test_deck_luau_compact_panel_forwards_systems_waiters_and_bots(self):
+        source = (ROOT / "deck.luau").read_text(encoding="utf-8")
+        compact = source[source.index("local function compactPanel") : source.index("local function timeLeft")]
+        for field in ("slots = panel.slots", "waiting = panel.waiting", "waiters = panel.waiters", "systems = panel.systems", "bots = panel.bots"):
+            self.assertIn(field, compact)
+
+    def test_ops_renders_remote_systems_across_widths_with_status_tones(self):
+        snap = {
+            "panel": {
+                "slots": [
+                    {"slot": 1, "state": "held", "holder": "build-job", "bot": "worker-a", "since": 1700000000},
+                    {"slot": 2, "state": "unknown", "holder": "", "bot": "", "since": 0},
+                ],
+                "waiters": [
+                    {"holder": "worker-b: ctest", "bot": "worker-b", "since": 1700000010},
+                ],
+                "systems": [
+                    {
+                        "name": "rtx2080",
+                        "host": "192.168.1.147",
+                        "kind": "gpu-builder",
+                        "arch": "x86_64",
+                        "gpu": "NVIDIA RTX 2080",
+                        "slots": 2,
+                        "tags": ["linux", "nvidia", "cuda"],
+                        "status": "online",
+                        "notes": "Primary remote GPU build and shader test node",
+                        "updated": 1700000000,
+                    },
+                    {
+                        "name": "arm-box",
+                        "host": "192.168.1.150",
+                        "kind": "cpu-builder",
+                        "arch": "aarch64",
+                        "gpu": "",
+                        "slots": 1,
+                        "tags": ["linux", "arm64"],
+                        "status": "busy",
+                        "notes": "Compiling release package",
+                        "updated": 1700000001,
+                    },
+                    {
+                        "name": "spare-node",
+                        "host": "10.0.0.42",
+                        "kind": "test-runner",
+                        "arch": "x86_64",
+                        "gpu": "",
+                        "slots": 0,
+                        "tags": [],
+                        "status": "offline",
+                        "notes": "Powered down for maintenance",
+                        "updated": 1700000002,
+                    },
+                ],
+            },
+            "auto_spawn": True,
+            "auto_spawn_open": "tab",
+        }
+        for cols in (56, 100, 200):
+            state = fleet_deck.DeckState(snap, initial_tab="ops")
+            lines = fleet_deck.render_lines(state, cols, 28, ansi=False)
+            self.assertEqual(len(lines), 28, cols)
+            for line in lines:
+                self.assertEqual(fleet_deck.display_width(line), cols, (cols, line))
+            rendered = "\n".join(lines)
+            for expected in (
+                "Build Slot 1",
+                "Waiting: worker-b",
+                "Remote Systems (3)",
+                "rtx2080",
+                "gpu-builder",
+                "2 slots",
+                "x86_64",
+                "NVIDIA RTX 2080",
+                "192.168.1.147",
+                "#linux",
+                "#nvidia",
+                "[online]",
+                "arm-box",
+                "1 slot",
+                "aarch64",
+                "[busy]",
+                "spare-node",
+                "[offline]",
+            ):
+                self.assertIn(expected, rendered, (cols, expected))
+            if cols >= 100:
+                self.assertIn("worker-a", rendered)
+                self.assertIn("Waiting: worker-b: ctest", rendered)
+                self.assertIn("Primary remote GPU build and shader test node", rendered)
+                self.assertIn("Compiling release package", rendered)
+                self.assertIn("Powered down for maintenance", rendered)
+            else:
+                self.assertIn("Primary remote GPU build", rendered)
+
+        # Verify ANSI status tones for online (green), busy (amber), offline (red/muted).
+        ansi_text = "\n".join(fleet_deck.render_lines(fleet_deck.DeckState(snap, initial_tab="ops"), 120, 28, ansi=True))
+        self.assertIn(fleet_deck.FG_GREEN + fleet_deck.C_BOLD + "[online] ", ansi_text)
+        self.assertIn(fleet_deck.FG_AMBER + fleet_deck.C_BOLD + "[busy] ", ansi_text)
+        self.assertIn(fleet_deck.FG_RED + fleet_deck.C_BOLD + "[offline] ", ansi_text)
+
+    def test_ops_filters_remote_systems_across_all_fields(self):
+        snap = {
+            "panel": {
+                "slots": [{"slot": 1, "state": "free", "holder": ""}],
+                "systems": [
+                    {
+                        "name": "rtx2080",
+                        "host": "192.168.1.147",
+                        "kind": "gpu-builder",
+                        "arch": "x86_64",
+                        "gpu": "NVIDIA RTX 2080",
+                        "slots": 2,
+                        "tags": ["linux", "nvidia"],
+                        "status": "online",
+                        "notes": "Shader lab host",
+                    },
+                    {
+                        "name": "arm-box",
+                        "host": "192.168.1.150",
+                        "kind": "cpu-builder",
+                        "arch": "aarch64",
+                        "gpu": "",
+                        "slots": 1,
+                        "tags": ["arm64"],
+                        "status": "offline",
+                        "notes": "Nightly tarball builder",
+                    },
+                ],
+            }
+        }
+        for query, expected_name in (
+            ("rtx2080", "rtx2080"),
+            ("gpu-builder", "rtx2080"),
+            ("192.168.1.147", "rtx2080"),
+            ("x86_64", "rtx2080"),
+            ("NVIDIA", "rtx2080"),
+            ("nvidia", "rtx2080"),
+            ("#linux", "rtx2080"),
+            ("online", "rtx2080"),
+            ("shader lab", "rtx2080"),
+            ("aarch64 offline", "arm-box"),
+            ("tarball", "arm-box"),
+        ):
+            state = fleet_deck.DeckState(snap, initial_tab="ops")
+            state.handle_key("/")
+            for ch in query:
+                state.handle_key(ch)
+            state.handle_key("\r")
+            sys_items = [it for it in state.ops_items() if it["kind"] == "system"]
+            self.assertEqual([it["name"] for it in sys_items], [expected_name], query)
+            rendered = "\n".join(fleet_deck.render_lines(state, 100, 20, ansi=False))
+            self.assertIn("Remote Systems (1)", rendered, query)
+            self.assertIn(expected_name, rendered, query)
+
+    def test_ops_handles_missing_empty_and_malformed_systems_safely(self):
+        # Missing or empty systems list omits the Remote Systems header entirely.
+        for missing_val in (None, [], "not-a-list", 42, ["bad", 123, None]):
+            snap = {"panel": {"slots": [{"slot": 1, "state": "free", "holder": ""}]}}
+            if missing_val is not None:
+                snap["panel"]["systems"] = missing_val
+            state = fleet_deck.DeckState(snap, initial_tab="ops")
+            rendered = "\n".join(fleet_deck.render_lines(state, 100, 20, ansi=False))
+            self.assertNotIn("Remote Systems", rendered, repr(missing_val))
+
+        # Huge / malformed fields, 10**400 integers, and ANSI/control sequences never crash or leak.
+        huge_int = 10**400
+        self.assertEqual(fleet_deck.safe_int(huge_int, -1), -1)
+        self.assertIsNone(fleet_deck.safe_float(huge_int))
+        bad_snap = {
+            "panel": {
+                "waiting": huge_int,
+                "slots": [{"slot": huge_int, "state": "weird", "holder": "H" * 200, "pid": huge_int, "bot": ["bad"]}],
+                "waiters": ["bad", {"holder": "W" * 200, "bot": {"bad": 1}, "pid": huge_int, "since": "nan"}],
+                "systems": [
+                    "not-a-dict",
+                    123,
+                    {},
+                    {
+                        "name": "ansi-box",
+                        "host": "ansi-box",
+                        "kind": "builder",
+                        "arch": "x86_64",
+                        "slots": huge_int,
+                        "status": "online",
+                        "notes": "clean \x1b[31mred\x1b[0m\x1b]0;osc\x07\x00tail",
+                    },
+                    {
+                        "name": "N" * 200,
+                        "host": "H" * 200,
+                        "kind": "K" * 120,
+                        "arch": {"bad": True},
+                        "gpu": "G" * 250,
+                        "slots": float("nan"),
+                        "tags": ["T" * 80] * 100,
+                        "status": "S" * 100,
+                        "notes": "X" * 500 + "\x1b[31m\t\n\x00",
+                    },
+                    {
+                        "name": "",
+                        "host": "10.0.0.99",
+                        "slots": True,
+                        "tags": "alpha, beta",
+                        "status": None,
+                        "notes": ["bad"],
+                    },
+                ],
+            }
+        }
+        for cols in (56, 100, 200):
+            state = fleet_deck.DeckState(bad_snap, initial_tab="ops")
+            for _ in range(7):
+                lines = fleet_deck.render_lines(state, cols, 16, ansi=False)
+                self.assertEqual(len(lines), 16, cols)
+                for line in lines:
+                    self.assertEqual(fleet_deck.display_width(line), cols, (cols, line))
+                joined = "\n".join(lines)
+                self.assertNotIn("\x1b", joined)
+                self.assertNotIn("[31m", joined)
+                self.assertNotIn("\x00", joined)
+                state.handle_key("j")
+
+        # Identical host and name is deduplicated on the hardware row, and ANSI notes are sanitized.
+        ansi_only = {"panel": {"systems": [bad_snap["panel"]["systems"][3]]}}
+        rendered_ansi = "\n".join(fleet_deck.render_lines(fleet_deck.DeckState(ansi_only, initial_tab="ops"), 100, 16, ansi=False))
+        self.assertIn("clean red tail", rendered_ansi)
+        self.assertNotIn("\x1b", rendered_ansi)
+        self.assertNotIn("[31m", rendered_ansi)
+        self.assertNotIn("\x00", rendered_ansi)
+        self.assertEqual(rendered_ansi.count("ansi-box"), 1)
+
+        # Dict slots with integer waiting fallback renders the waiting count.
+        dict_slots = {
+            "panel": {
+                "slots": {
+                    "slots": [{"slot": 1, "state": "held", "holder": "job-1"}],
+                    "waiting": 3,
+                }
+            }
+        }
+        rendered_wait = "\n".join(fleet_deck.render_lines(fleet_deck.DeckState(dict_slots, initial_tab="ops"), 100, 16, ansi=False))
+        self.assertIn("3 waiting", rendered_wait)
+
+    def test_ops_scroll_and_actions_on_systems_and_mux_in_short_frame(self):
+        snap = {
+            "panel": {
+                "slots": [
+                    {"slot": 1, "state": "held", "holder": "job-1"},
+                    {"slot": 2, "state": "free", "holder": ""},
+                ],
+                "systems": [
+                    {
+                        "name": "node-1",
+                        "host": "10.0.0.1",
+                        "kind": "gpu-builder",
+                        "arch": "x86_64",
+                        "gpu": "GPU A",
+                        "slots": 2,
+                        "tags": ["linux"],
+                        "status": "online",
+                        "notes": "First remote node",
+                    },
+                    {
+                        "name": "node-2",
+                        "host": "10.0.0.2",
+                        "kind": "cpu-builder",
+                        "arch": "aarch64",
+                        "slots": 1,
+                        "tags": ["arm64"],
+                        "status": "busy",
+                        "notes": "Second remote node",
+                    },
+                    {
+                        "name": "node-3",
+                        "host": "10.0.0.3",
+                        "kind": "test-runner",
+                        "arch": "x86_64",
+                        "slots": 1,
+                        "status": "offline",
+                        "notes": "Third remote node",
+                    },
+                ],
+            },
+            "mux_sessions": [
+                {"name": "bg-worker", "attached": False, "panes": 2, "working": 1, "blocked": 0},
+            ],
+        }
+        # Short frame (12 rows -> 8 body rows -> 7 scrollable rows): forces scrolling into Remote Systems.
+        state = fleet_deck.DeckState(snap, initial_tab="ops")
+        # Move to mux session (index 2) and press Enter -> attach_mux.
+        state.handle_key("j")
+        state.handle_key("j")
+        self.assertTrue(state.handle_key("\r"))
+        self.assertEqual(state.result_action, {"action": "attach_mux", "session": "bg-worker"})
+
+        # Continue down to the last system (node-3), verify it scrolls into view and Enter does nothing.
+        state.result_action = None
+        state.handle_key("j")  # node-1
+        state.handle_key("j")  # node-2
+        state.handle_key("j")  # node-3
+        lines_bottom = fleet_deck.render_lines(state, 80, 12, ansi=False)
+        self.assertEqual(len(lines_bottom), 12)
+        for line in lines_bottom:
+            self.assertEqual(fleet_deck.display_width(line), 80, line)
+        text_bottom = "\n".join(lines_bottom)
+        self.assertIn("node-3", text_bottom)
+        self.assertIn("Third remote node", text_bottom)
+        self.assertFalse(state.handle_key("\r"))
+        self.assertIsNone(state.result_action)
+
+        # Scroll back up to first system (node-1) and verify Remote Systems (3) header scrolls back into view.
+        state.handle_key("k")  # node-2
+        state.handle_key("k")  # node-1
+        lines_first_sys = fleet_deck.render_lines(state, 80, 12, ansi=False)
+        text_first_sys = "\n".join(lines_first_sys)
+        self.assertIn("Remote Systems (3)", text_first_sys)
+        self.assertIn("node-1", text_first_sys)
+
+    def test_double_width_unicode_never_underfills_or_emits_double_ellipsis(self):
+        snap = {
+            "panel": {
+                "slots": [
+                    {"slot": 1, "state": "held", "holder": "漢字ビルド🚀" * 10, "bot": "作業員"},
+                ],
+                "waiters": [
+                    {"holder": "待機中ビルド🔥" * 10, "bot": "待機員"},
+                ],
+                "systems": [
+                    {
+                        "name": "東京ノード🖥️" * 6,
+                        "host": "192.168.1.200",
+                        "kind": "ビルド機" * 6,
+                        "arch": "x86_64",
+                        "gpu": "描画装置⚡" * 8,
+                        "slots": 2,
+                        "tags": ["日本語", "高速🚀"],
+                        "status": "online",
+                        "notes": "詳細メモテスト🔧" * 10,
+                    },
+                ],
+                "bots": [
+                    {
+                        "name": "ボット名前🤖" * 6,
+                        "account": "bot-cjk",
+                        "session": True,
+                        "roles": "開発担当" * 6,
+                        "five_hour": 80,
+                        "seven_day": 40,
+                        "pacing": {"level": "slow", "max_subagents": 1, "reason": "使用量が高いです⚠️" * 6},
+                        "tasks": [],
+                    },
+                ],
+            }
+        }
+        for tab in ("ops", "bots"):
+            for cols in (50, 56, 57, 100, 200):
+                state = fleet_deck.DeckState(snap, initial_tab=tab)
+                lines = fleet_deck.render_lines(state, cols, 20, ansi=False)
+                self.assertEqual(len(lines), 20, (tab, cols))
+                for line in lines:
+                    self.assertEqual(fleet_deck.display_width(line), cols, (tab, cols, line))
+                    self.assertNotIn("……", line, (tab, cols, line))
+
+    def test_bots_tab_renders_non_normal_pacing_and_ignores_normal_or_malformed(self):
+        snap = {
+            "panel": {
+                "usage_stop": 95,
+                "bots": [
+                    {
+                        "name": "worker-a",
+                        "account": "worker-a",
+                        "session": True,
+                        "roles": "dev",
+                        "five_hour": 30,
+                        "seven_day": 20,
+                        "pacing": {"level": "normal", "max_subagents": 3, "reason": "ok"},
+                        "tasks": [],
+                    },
+                    {
+                        "name": "worker-b",
+                        "account": "worker-b",
+                        "session": True,
+                        "roles": "build",
+                        "five_hour": 84,
+                        "seven_day": 50,
+                        "pacing": {"level": "slow", "max_subagents": 1, "reason": "5h usage high"},
+                        "tasks": [],
+                    },
+                    {
+                        "name": "worker-c",
+                        "account": "worker-c",
+                        "session": False,
+                        "roles": "ops",
+                        "five_hour": 96,
+                        "seven_day": 70,
+                        "pacing": {"level": "pause", "max_subagents": 0, "reason": "quota ceiling reached"},
+                        "tasks": [],
+                    },
+                    {
+                        "name": "worker-d",
+                        "account": "worker-d",
+                        "session": False,
+                        "roles": "qa",
+                        "five_hour": -1,
+                        "seven_day": -1,
+                        "pacing": "malformed",
+                        "tasks": [],
+                    },
+                    {
+                        "name": "worker-e",
+                        "account": "worker-e",
+                        "session": False,
+                        "roles": "docs",
+                        "five_hour": -1,
+                        "seven_day": -1,
+                        "pacing": {"level": "slow", "max_subagents": float("nan"), "reason": "R" * 200},
+                        "tasks": [],
+                    },
+                    {
+                        "name": "worker-f",
+                        "account": "worker-f",
+                        "session": False,
+                        "roles": "release",
+                        "five_hour": -1,
+                        "seven_day": -1,
+                        "pacing": {"level": "slow", "max_subagents": True, "reason": "bool subagents"},
+                        "tasks": [],
+                    },
+                    {
+                        "name": "worker-g",
+                        "account": "worker-g",
+                        "session": False,
+                        "roles": "triage",
+                        "five_hour": -1,
+                        "seven_day": -1,
+                        "pacing": {"level": "pause", "max_subagents": False, "reason": ""},
+                        "tasks": [],
+                    },
+                    {
+                        "name": "worker-h",
+                        "account": "worker-h",
+                        "session": False,
+                        "roles": "ci",
+                        "five_hour": -1,
+                        "seven_day": -1,
+                        "pacing": {"level": "turbo", "max_subagents": 9, "reason": "unknown level"},
+                        "tasks": [],
+                    },
+                    {
+                        "name": "worker-long-roles",
+                        "account": "worker-long-roles",
+                        "session": True,
+                        "roles": "builder, release, shader-qa, integration, ops",
+                        "five_hour": -1,
+                        "seven_day": -1,
+                        "pacing": {"level": "slow", "max_subagents": 1, "reason": "narrow check"},
+                        "tasks": [],
+                    },
+                ],
+                "tasks": [],
+            }
+        }
+        for cols in (50, 56, 100, 200):
+            state = fleet_deck.DeckState(snap, initial_tab="bots")
+            lines = fleet_deck.render_lines(state, cols, 40, ansi=False)
+            self.assertEqual(len(lines), 40, cols)
+            for line in lines:
+                self.assertEqual(fleet_deck.display_width(line), cols, (cols, line))
+            rendered = "\n".join(lines)
+            line_a = next(ln for ln in lines if "worker-a" in ln)
+            line_b = next(ln for ln in lines if "worker-b" in ln)
+            line_c = next(ln for ln in lines if "worker-c" in ln)
+            line_d = next(ln for ln in lines if "worker-d" in ln)
+            line_e = next(ln for ln in lines if "worker-e" in ln)
+            line_f = next(ln for ln in lines if "worker-f" in ln)
+            line_g = next(ln for ln in lines if "worker-g" in ln)
+            line_h = next(ln for ln in lines if "worker-h" in ln)
+            line_long = next(ln for ln in lines if "worker-long-roles" in ln)
+            self.assertNotIn("pacing:", line_a)
+            self.assertIn("pacing: slow (1)", line_b)
+            self.assertIn("pacing: pause", line_c)
+            self.assertNotIn("pacing: pause (0)", line_c)
+            self.assertNotIn("pacing:", line_d)
+            self.assertIn("pacing: slow", line_e)
+            self.assertIn("pacing: slow", line_f)
+            self.assertNotIn("pacing: slow (1)", line_f)
+            self.assertIn("pacing: pause", line_g)
+            self.assertNotIn("pacing: pause (0)", line_g)
+            self.assertNotIn("pacing:", line_h)
+            self.assertIn("pacing: slow (1)", line_long, cols)
+            if cols >= 100:
+                self.assertIn("5h usage high", line_b)
+                self.assertIn("quota ceiling reached", line_c)
+            self.assertIn("worker-b", rendered)
+
+        # Verify ANSI pacing badge colors (amber for slow, red for pause).
+        ansi_bots = "\n".join(fleet_deck.render_lines(fleet_deck.DeckState(snap, initial_tab="bots"), 120, 40, ansi=True))
+        self.assertIn(fleet_deck.FG_AMBER + fleet_deck.C_BOLD + "  pacing: slow (1)", ansi_bots)
+        self.assertIn(fleet_deck.FG_RED + fleet_deck.C_BOLD + "  pacing: pause", ansi_bots)
+
+        # Verify filtering bots by /pacing, level, and reason works and excludes normal/unknown bots.
+        state_f = fleet_deck.DeckState(snap, initial_tab="bots")
+        state_f.filter_text = "pacing"
+        self.assertEqual(
+            [b["name"] for b in state_f.bots_list()],
+            ["worker-b", "worker-c", "worker-e", "worker-f", "worker-g", "worker-long-roles"],
+        )
+        state_f.filter_text = "pause"
+        self.assertEqual([b["name"] for b in state_f.bots_list()], ["worker-c", "worker-g"])
+        state_f.filter_text = "5h usage"
+        self.assertEqual([b["name"] for b in state_f.bots_list()], ["worker-b"])
+
 
 class FleetDashboardTest(unittest.TestCase):
     def rendered(self, cols, rows=40, view="grid", snapshot=None):

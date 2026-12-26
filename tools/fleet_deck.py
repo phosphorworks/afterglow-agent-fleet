@@ -9,7 +9,7 @@ via $AFTERGLOW_RESULT). Displays the fleet dashboard and five full-width views:
   2. Bots & Quotas - Bot cards, 5h/7d quota meters (omitting unknown), all active tasks
   3. Needs You     - Pending permission requests (full wrapped calls), questions, provider alerts
   4. Changes & PR  - Focused pane git changes, PR status/checks, and worktrees
-  5. Slots & Ops   - Build slots, PR waits, auto-spawn controls, mux sessions
+  5. Slots & Ops   - Build slots, waiters, remote systems, PR waits, auto-spawn controls, mux sessions
 """
 
 import argparse
@@ -129,6 +129,9 @@ def apply_theme(theme):
             globals()[name] = code
 
 
+_ANSI_ESC = re.compile(
+    r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])"
+)
 _CONTROLS = re.compile(
     "[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069\u2028\u2029]+"
 )
@@ -203,7 +206,7 @@ def safe_int(val, default=0):
         if not math.isfinite(f):
             return default
         return int(round(f))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
@@ -213,12 +216,85 @@ def safe_float(val):
     try:
         f = float(val)
         return f if math.isfinite(f) else None
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
 def sanitize(text):
-    return _CONTROLS.sub(" ", str(text if text is not None else "").replace("\t", "    "))
+    raw = str(text if text is not None else "").replace("\t", "    ")
+    raw = _ANSI_ESC.sub("", raw)
+    return _CONTROLS.sub(" ", raw)
+
+
+def _clean_str(val):
+    if not isinstance(val, (str, int, float)) or isinstance(val, bool):
+        return ""
+    if isinstance(val, float) and not math.isfinite(val):
+        return ""
+    try:
+        return sanitize(val).strip()
+    except ValueError:
+        return ""
+
+
+def _bot_pacing(bot):
+    """Returns (level, badge, reason, color) for non-normal bot pacing, or None."""
+    pacing = safe_dict(bot.get("pacing"))
+    level = _clean_str(pacing.get("level")).lower()
+    if level not in ("slow", "pause"):
+        return None
+    max_sub = safe_int(pacing.get("max_subagents"), -1)
+    reason = _clean_str(pacing.get("reason"))
+    if level == "slow":
+        badge = f"pacing: slow ({max_sub})" if max_sub >= 0 else "pacing: slow"
+        color = FG_AMBER
+    else:
+        badge = f"pacing: pause ({max_sub})" if max_sub > 0 else "pacing: pause"
+        color = FG_RED
+    return level, badge, reason, color
+
+
+def _parse_system(raw):
+    if not isinstance(raw, dict):
+        return None
+    host = _clean_str(raw.get("host"))
+    name = _clean_str(raw.get("name")) or host or "unnamed"
+    kind = _clean_str(raw.get("kind"))
+    arch = _clean_str(raw.get("arch"))
+    gpu = _clean_str(raw.get("gpu"))
+    notes = _clean_str(raw.get("notes"))
+    raw_status = _clean_str(raw.get("status")).lower()
+    status = raw_status if raw_status else "unknown"
+    raw_slots = raw.get("slots")
+    slots_n = safe_int(raw_slots, -1)
+    if slots_n > 0:
+        slots_text = "1 slot" if slots_n == 1 else f"{slots_n} slots"
+    elif slots_n == 0 and raw_slots is not None and not isinstance(raw_slots, bool):
+        slots_text = "0 slots"
+    else:
+        slots_text = ""
+    raw_tags = raw.get("tags")
+    if isinstance(raw_tags, list):
+        tags = [t for t in (_clean_str(x) for x in raw_tags[:64]) if t]
+    elif isinstance(raw_tags, str):
+        tags = [t.strip() for t in sanitize(raw_tags).split(",") if t.strip()][:64]
+    else:
+        tags = []
+    return {
+        "kind": "system",
+        "title": name,
+        "state": status,
+        "detail": " · ".join(p for p in (kind, slots_text, arch, gpu, host) if p),
+        "name": name,
+        "sys_kind": kind,
+        "host": host,
+        "arch": arch,
+        "gpu": gpu,
+        "slots_text": slots_text,
+        "tags": tags,
+        "notes": notes,
+        "raw": raw,
+    }
 
 
 def char_width(ch):
@@ -293,10 +369,13 @@ def wrap_text(text, max_cols, max_lines=6):
 
 
 def pad_right(text, cols):
+    text = sanitize(text)
+    if cols <= 0:
+        return ""
+    if display_width(text) > cols:
+        text = truncate(text, cols)
     w = display_width(text)
-    if w >= cols:
-        return truncate(text, cols)
-    return text + (" " * (cols - w))
+    return text + (" " * max(0, cols - w))
 
 
 def meter_bar(pct, cells=10):
@@ -732,6 +811,8 @@ class DeckState:
                 elif isinstance(tk, str):
                     matched = by_id.get(tk)
                     task_parts.append(f"{tk} {task_title(matched) if matched else ''}")
+            pacing = _bot_pacing(b)
+            pacing_filter = f"{pacing[1]} {pacing[2]}" if pacing else ""
             if filter_match(
                 self.filter_text,
                 b.get("bot"),
@@ -740,6 +821,7 @@ class DeckState:
                 b.get("status"),
                 b.get("roles"),
                 " ".join(task_parts),
+                pacing_filter,
             ):
                 out.append(b)
         return out
@@ -786,41 +868,75 @@ class DeckState:
         raw_slots = self.panel.get("slots")
         if isinstance(raw_slots, dict):
             slot_list = safe_list(raw_slots.get("slots"))
-            waiting_list = safe_list(raw_slots.get("waiting"))
-            waiting_count = len(waiting_list)
+            raw_slots_waiting = raw_slots.get("waiting")
+            raw_waiting = raw_slots_waiting
+            if not isinstance(raw_waiting, list):
+                raw_waiting = raw_slots.get("waiters")
+            if not isinstance(raw_waiting, list):
+                raw_waiting = self.panel.get("waiters")
+            waiting_list = [w for w in safe_list(raw_waiting) if isinstance(w, dict)]
+            waiting_count = (
+                len(waiting_list)
+                if waiting_list
+                else safe_int(self.panel.get("waiting"), safe_int(raw_slots_waiting, 0))
+            )
         else:
             slot_list = safe_list(raw_slots)
-            waiting_list = []
-            waiting_count = safe_int(self.panel.get("waiting"), 0)
+            raw_waiters = self.panel.get("waiters")
+            raw_waiting = self.panel.get("waiting")
+            if isinstance(raw_waiters, list):
+                waiting_list = [w for w in raw_waiters if isinstance(w, dict)]
+            elif isinstance(raw_waiting, list):
+                waiting_list = [w for w in raw_waiting if isinstance(w, dict)]
+            else:
+                waiting_list = []
+            waiting_count = len(waiting_list) if waiting_list else safe_int(raw_waiting, 0)
 
         for idx, sl in enumerate(slot_list, start=1):
             if not isinstance(sl, dict):
                 continue
-            held = sl.get("state") == "held" or bool(sl.get("held"))
+            raw_state = _clean_str(sl.get("state")).lower()
+            if raw_state in ("held", "free", "unknown"):
+                slot_state = raw_state
+            else:
+                slot_state = "held" if bool(sl.get("held")) else "free"
             slot_num = safe_int(sl.get("slot"), idx)
-            holder = sanitize(sl.get("holder") or "free")
+            holder = _clean_str(sl.get("holder")) or ("free" if slot_state == "free" else slot_state)
+            bot = _clean_str(sl.get("bot"))
             pid = safe_int(sl.get("pid"), 0)
+            detail = f"holder: {holder}"
+            if bot and bot.lower() not in holder.lower():
+                detail += f" ({bot})"
+            if pid > 0:
+                detail += f" (pid {pid})"
             entry = {
                 "kind": "slot",
                 "title": f"Build Slot {slot_num}",
-                "state": "held" if held else "free",
-                "detail": f"holder: {holder}" + (f" (pid {pid})" if pid > 0 else ""),
+                "state": slot_state,
+                "detail": detail,
                 "raw": sl,
             }
-            if filter_match(self.filter_text, entry["title"], entry["detail"]):
+            if filter_match(self.filter_text, entry["title"], entry["detail"], slot_state, bot):
                 items.append(entry)
 
         for w in waiting_list:
-            if not isinstance(w, dict):
-                continue
+            holder = _clean_str(w.get("holder")) or "unknown"
+            bot = _clean_str(w.get("bot"))
+            pid = safe_int(w.get("pid"), 0)
+            detail_parts = []
+            if bot and bot.lower() not in holder.lower():
+                detail_parts.append(f"bot: {bot}")
+            if pid > 0:
+                detail_parts.append(f"pid {pid}")
+            detail = " · ".join(detail_parts) if detail_parts else "queued for build slot"
             entry = {
                 "kind": "slot_wait",
-                "title": f"Waiting: {sanitize(w.get('holder') or 'unknown')}",
+                "title": f"Waiting: {holder}",
                 "state": "waiting",
-                "detail": f"pid {safe_int(w.get('pid'), 0)}",
+                "detail": detail,
                 "raw": w,
             }
-            if filter_match(self.filter_text, entry["title"], entry["detail"]):
+            if filter_match(self.filter_text, entry["title"], entry["detail"], bot):
                 items.append(entry)
         if not waiting_list and waiting_count > 0:
             entry = {
@@ -888,6 +1004,23 @@ class DeckState:
                 "raw": sess,
             }
             if filter_match(self.filter_text, entry["title"], entry["detail"]):
+                items.append(entry)
+
+        for raw_sys in safe_list(self.panel.get("systems")):
+            entry = _parse_system(raw_sys)
+            if entry is None:
+                continue
+            if filter_match(
+                self.filter_text,
+                entry["name"],
+                entry["sys_kind"],
+                entry["host"],
+                entry["arch"],
+                entry["gpu"],
+                " ".join(f"#{t}" for t in entry["tags"]),
+                entry["state"],
+                entry["notes"],
+            ):
                 items.append(entry)
         return items
 
@@ -1334,7 +1467,20 @@ def _render_bots(state, cols, budget, sty):
         head = f"{'▎ ' if is_sel else '  '}{icon} {name}"
         if roles:
             head += f"  [{roles}]"
-        rows_out.append(sty(bg + st_col + C_BOLD, pad_right(head, cols)))
+        pacing = _bot_pacing(b)
+        if pacing:
+            _, badge, reason, p_col = pacing
+            badge_w = display_width(badge)
+            if display_width(head) + 2 + badge_w > cols:
+                head = truncate(head, max(12, cols - badge_w - 2))
+            head_parts = [(st_col + C_BOLD, head), (p_col + C_BOLD, f"  {badge}")]
+            if reason:
+                rem = cols - display_width(head) - 2 - badge_w - 3
+                if rem >= 8:
+                    head_parts.append((FG_MUTED, f" · {reason}"))
+            rows_out.append(_row(sty, bg, head_parts, [], cols))
+        else:
+            rows_out.append(sty(bg + st_col + C_BOLD, pad_right(head, cols)))
 
         # Quota line (omit unknown / -1 windows cleanly)
         q_items = []
@@ -1431,6 +1577,57 @@ def _render_changes(state, cols, budget, sty):
     return rows_out
 
 
+def _system_status_style(status):
+    if status == "online":
+        return "●", FG_GREEN
+    if status == "busy":
+        return "●", FG_AMBER
+    if status == "offline":
+        return "○", FG_RED
+    return "○", FG_MUTED
+
+
+def _render_system_rows(item, is_sel, cols, sty):
+    bg = BG_CURSOR if is_sel else BG_MAIN
+    mark = "▎ " if is_sel else "  "
+    indent = "▎   " if is_sel else "    "
+    mark_col = FG_ACCENT if is_sel else FG_SUBTLE
+    status = item["state"]
+    icon, st_col = _system_status_style(status)
+    offline = status == "offline"
+    name_col = (FG_MUTED if offline else FG_STRONG) + C_BOLD
+    badge_text = f"[{truncate(status, 12)}] "
+
+    specs = [p for p in (item["sys_kind"], item["slots_text"], item["arch"]) if p]
+    left1 = [(mark_col, mark), (st_col + C_BOLD, f"{icon} "), (name_col, item["name"])]
+    if specs:
+        left1.append((FG_MUTED, "  " + " · ".join(specs)))
+    right1 = [(st_col + C_BOLD, badge_text)]
+    out = [_row(sty, bg, left1, right1, cols)]
+
+    hw_parts = []
+    if item["gpu"]:
+        hw_parts.append((FG_MUTED if offline else FG_ACCENT, item["gpu"]))
+    if item["host"] and item["host"] != item["name"]:
+        hw_parts.append((FG_MUTED if offline else FG_TEXT, item["host"]))
+    if item["tags"]:
+        tag_str = " ".join(f"#{t}" for t in item["tags"][:16])
+        hw_parts.append((FG_MUTED if offline else FG_PURPLE, tag_str))
+    if hw_parts:
+        left2 = [(mark_col, indent)]
+        for idx, part in enumerate(hw_parts):
+            if idx > 0:
+                left2.append((FG_SUBTLE, " · "))
+            left2.append(part)
+        out.append(_row(sty, bg, left2, [], cols))
+
+    if item["notes"]:
+        note_col = FG_MUTED + C_ITALIC if offline else FG_MUTED
+        out.append(_row(sty, bg, [(mark_col, indent), (note_col, item["notes"])], [], cols))
+
+    return out
+
+
 def _render_ops(state, cols, budget, sty):
     items = state.ops_items()
     state.clamp_cursor()
@@ -1450,18 +1647,58 @@ def _render_ops(state, cols, budget, sty):
         )
     )
     if not items:
-        rows_out.append(sty(FG_MUTED + C_ITALIC, pad_right("  No active build slots, PR waits, or mux sessions.", cols)))
+        empty_msg = (
+            "  No ops items match the current filter."
+            if state.filter_text
+            else "  No active build slots, remote systems, PR waits, or mux sessions."
+        )
+        rows_out.append(sty(FG_MUTED + C_ITALIC, pad_right(empty_msg, cols)))
         return rows_out
+
+    sys_count = sum(1 for it in items if it["kind"] == "system")
+    blocks = []
+    spans = []
+    sys_hdr_row = None
+    first_sys_idx = None
     for idx, item in enumerate(items):
-        if len(rows_out) >= budget:
-            break
-        is_sel = idx == cur
-        bg = BG_CURSOR if is_sel else BG_MAIN
-        st_name = item["state"]
-        col = FG_AMBER if st_name in ("held", "waiting") else (FG_ACCENT if st_name in ("running", "attached") else FG_MUTED)
-        title_w = min(34, max(16, cols // 3))
-        line = f"{'▎ ' if is_sel else '  '}{pad_right(truncate(item['title'], title_w), title_w)} [{pad_right(truncate(st_name, 8), 8)}]  {item['detail']}"
-        rows_out.append(sty(bg + col, pad_right(line, cols)))
+        if item["kind"] == "system":
+            if sys_hdr_row is None:
+                sys_hdr_row = len(blocks)
+                first_sys_idx = idx
+                blocks.append(
+                    _row(
+                        sty,
+                        BG_SURFACE,
+                        [(FG_MUTED + C_BOLD, f"  Remote Systems ({sys_count})")],
+                        [],
+                        cols,
+                    )
+                )
+            top = len(blocks)
+            blocks.extend(_render_system_rows(item, idx == cur, cols, sty))
+            spans.append((top, len(blocks)))
+        else:
+            top = len(blocks)
+            is_sel = idx == cur
+            bg = BG_CURSOR if is_sel else BG_MAIN
+            st_name = item["state"]
+            col = FG_AMBER if st_name in ("held", "waiting") else (FG_ACCENT if st_name in ("running", "attached") else FG_MUTED)
+            title_w = min(34, max(16, cols // 3))
+            line = f"{'▎ ' if is_sel else '  '}{pad_right(truncate(item['title'], title_w), title_w)} [{pad_right(truncate(st_name, 8), 8)}]  {item['detail']}"
+            blocks.append(sty(bg + col, pad_right(line, cols)))
+            spans.append((top, len(blocks)))
+
+    room = max(1, budget - len(rows_out))
+    top, bottom = spans[cur]
+    if first_sys_idx is not None and cur == first_sys_idx and sys_hdr_row is not None:
+        top = sys_hdr_row
+    scroll = max(0, min(state.scroll["ops"], max(0, len(blocks) - room)))
+    if top < scroll:
+        scroll = top
+    if bottom > scroll + room:
+        scroll = bottom - room
+    state.scroll["ops"] = scroll
+    rows_out.extend(blocks[scroll : scroll + room])
     return rows_out
 
 
@@ -1483,11 +1720,14 @@ def _cut_parts(parts, width):
         if room <= 0:
             break
         text = sanitize(text)
-        if display_width(text) > room:
+        clipped = display_width(text) > room
+        if clipped:
             text = truncate(text, room)
         if text:
             out.append((code, text))
             used += display_width(text)
+        if clipped:
+            break
     return out, used
 
 
