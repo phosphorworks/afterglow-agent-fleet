@@ -673,21 +673,32 @@ class FleetDeckTest(unittest.TestCase):
                         "notes": "Third remote node",
                     },
                 ],
+                "tabs": {
+                    "pr_waits": {
+                        "count": "1",
+                        "rows": [
+                            {
+                                "text": "example-org/app #42 · worker-a · 2/3 passed",
+                                "state": "working",
+                                "cells": [
+                                    [{"text": "example-org/app #42"}],
+                                    [{"text": "worker-a"}],
+                                    [{"text": "2/3 passed"}],
+                                ],
+                            }
+                        ],
+                    }
+                },
             },
             "mux_sessions": [
                 {"name": "bg-worker", "attached": False, "panes": 2, "working": 1, "blocked": 0},
             ],
         }
-        # Short frame (12 rows -> 8 body rows -> 7 scrollable rows): forces scrolling into Remote Systems.
+        # A 12-row frame leaves 7 scrollable rows, which forces scrolling across systems and mux.
         state = fleet_deck.DeckState(snap, initial_tab="ops")
-        # Move to mux session (index 2) and press Enter -> attach_mux.
-        state.handle_key("j")
-        state.handle_key("j")
-        self.assertTrue(state.handle_key("\r"))
-        self.assertEqual(state.result_action, {"action": "attach_mux", "session": "bg-worker"})
-
-        # Continue down to the last system (node-3), verify it scrolls into view and Enter does nothing.
-        state.result_action = None
+        # Order is slots (0, 1), remote systems (2, 3, 4), PR waits (5), then mux session (6).
+        # Move down to the last system (node-3), verify it scrolls into view and Enter does nothing.
+        state.handle_key("j")  # slot 2
         state.handle_key("j")  # node-1
         state.handle_key("j")  # node-2
         state.handle_key("j")  # node-3
@@ -701,13 +712,36 @@ class FleetDeckTest(unittest.TestCase):
         self.assertFalse(state.handle_key("\r"))
         self.assertIsNone(state.result_action)
 
+        # Move to PR wait (index 5) and verify it scrolls into view and Enter does nothing.
+        state.handle_key("j")  # example-org/app #42
+        lines_pr = fleet_deck.render_lines(state, 80, 12, ansi=False)
+        self.assertIn("example-org/app #42", "\n".join(lines_pr))
+        self.assertFalse(state.handle_key("\r"))
+        self.assertIsNone(state.result_action)
+
+        # Move to mux session (index 6) and press Enter -> attach_mux.
+        state.handle_key("j")  # mux:bg-worker
+        lines_mux = fleet_deck.render_lines(state, 80, 12, ansi=False)
+        self.assertIn("mux:bg-worker", "\n".join(lines_mux))
+        self.assertTrue(state.handle_key("\r"))
+        self.assertEqual(state.result_action, {"action": "attach_mux", "session": "bg-worker"})
+
         # Scroll back up to first system (node-1) and verify Remote Systems (3) header scrolls back into view.
+        state.result_action = None
+        state.handle_key("k")  # example-org/app #42
+        state.handle_key("k")  # node-3
         state.handle_key("k")  # node-2
         state.handle_key("k")  # node-1
         lines_first_sys = fleet_deck.render_lines(state, 80, 12, ansi=False)
         text_first_sys = "\n".join(lines_first_sys)
         self.assertIn("Remote Systems (3)", text_first_sys)
         self.assertIn("node-1", text_first_sys)
+
+        # Scroll all the way back up to Build Slot 1.
+        state.handle_key("k")  # slot 2
+        state.handle_key("k")  # slot 1
+        lines_top = fleet_deck.render_lines(state, 80, 12, ansi=False)
+        self.assertIn("Build Slot 1", "\n".join(lines_top))
 
     def test_double_width_unicode_never_underfills_or_emits_double_ellipsis(self):
         snap = {
@@ -1679,6 +1713,211 @@ class FleetDashboardTest(unittest.TestCase):
         self.assertIn("tall-gpu-node", rendered)
         self.assertIn("6/6 busy", rendered)
         self.assertNotIn("unreachable", rendered)
+
+    def test_adaptive_tab_bar_keeps_all_six_tabs_visible_and_clickable_across_widths(self):
+        snap = {
+            "agents": [{"pane_id": i, "name": f"agent-{i}", "state": "working"} for i in range(1, 15)],
+            "panel": {
+                "settings": {"auto-spawn": "on"},
+                "tasks": [{"id": f"T-{i}", "state": "open", "request": f"Task {i}"} for i in range(1, 12)],
+                "bots": [{"name": f"worker-{i}", "account": f"worker-{i}", "session": True} for i in range(1, 6)],
+                "slots": [{"slot": 1, "state": "free", "holder": ""}],
+            },
+            "needs": [],
+            "git": {"is_repo": True, "files": []},
+            "mux_sessions": [],
+            "auto_spawn": True,
+        }
+        expected_tabs = ["fleet", "tasks", "bots", "needs", "changes", "ops"]
+
+        for cols in (40, 56, 80, 90, 100, 140):
+            state = fleet_deck.DeckState(snap, initial_tab="fleet")
+            ansi_lines = fleet_deck.render_lines(state, cols, 24, ansi=True)
+            self.assertEqual(fleet_deck.display_width(fleet_deck._ANSI_ESC.sub("", ansi_lines[0])), cols, cols)
+            lines = fleet_deck.render_lines(state, cols, 24, ansi=False)
+            self.assertEqual(len(lines), 24, cols)
+            for line in lines:
+                self.assertEqual(fleet_deck.display_width(line), cols, (cols, line))
+
+            tab_hits = [(first, last, target[1]) for row, first, last, target in state.hits if row == 0 and target[0] == "tab"]
+            self.assertEqual([tid for _, _, tid in tab_hits], expected_tabs, cols)
+            prev_last = -1
+            for idx, (first, last, tid) in enumerate(tab_hits):
+                num = fleet_deck.TABS[idx][1]
+                self.assertGreaterEqual(first, 0, (cols, tid))
+                self.assertGreater(last, first, (cols, tid))
+                self.assertLessEqual(last, cols, (cols, tid))
+                self.assertGreater(first, prev_last, (cols, tid))
+                span = lines[0][first:last]
+                self.assertTrue(span.startswith(f" {num}"), (cols, tid, span))
+                self.assertTrue(span.endswith(" "), (cols, tid, span))
+                if idx < len(tab_hits) - 1:
+                    self.assertEqual(lines[0][last], " ", (cols, tid))
+                prev_last = last
+
+            # Clicking a separator column leaves the active tab unchanged.
+            self.assertFalse(state.handle_key(f"MOUSE:0:{tab_hits[0][1]}:0"))
+            self.assertEqual(state.tab, "fleet", cols)
+
+            # Clicking tab 5 switches to "ops".
+            ops_first, ops_last, _ = tab_hits[-1]
+            self.assertFalse(state.handle_key(f"MOUSE:0:{ops_first}:0"))
+            self.assertEqual(state.tab, "ops", cols)
+            state.tab = "fleet"
+            self.assertFalse(state.handle_key(f"MOUSE:0:{ops_last - 1}:0"))
+            self.assertEqual(state.tab, "ops", cols)
+
+            if cols == 140:
+                for label in ("0 Fleet (14)", "1 Tasks (11)", "2 Bots & Quotas (5)", "3 Needs You", "4 Changes & PR", "5 Slots & Ops", "Auto-spawn: ON"):
+                    self.assertIn(label, lines[0])
+            elif cols == 56:
+                for label in ("0 Fleet", "1 Tasks", "2 Bots", "3 Needs", "4 PRs", "5 Slots"):
+                    self.assertIn(label, lines[0])
+
+        # At 90 columns with active state.tab == "ops", render_lines shows and highlights tab 5 ("5 Slots").
+        state_ops = fleet_deck.DeckState(snap, initial_tab="ops")
+        plain_90 = fleet_deck.render_lines(state_ops, 90, 24, ansi=False)
+        self.assertEqual(fleet_deck.display_width(plain_90[0]), 90)
+        self.assertIn(" 5 Slots ", plain_90[0])
+        ansi_90 = fleet_deck.render_lines(state_ops, 90, 24, ansi=True)
+        self.assertIn(fleet_deck.BG_ACCENT + fleet_deck.FG_DARK + fleet_deck.C_BOLD + " 5 Slots ", ansi_90[0])
+
+        # Even at 40 columns on ops, active tab shows "5 Slots" and all 6 tabs remain clickable.
+        plain_40 = fleet_deck.render_lines(state_ops, 40, 24, ansi=False)
+        self.assertEqual(fleet_deck.display_width(plain_40[0]), 40)
+        self.assertIn(" 5 Slots ", plain_40[0])
+        self.assertEqual(
+            [target[1] for row, _, _, target in state_ops.hits if row == 0 and target[0] == "tab"],
+            expected_tabs,
+        )
+
+        # All 6 tabs with non-zero counts still fit and remain clickable at 90 columns.
+        busy_snap = dict(snap)
+        busy_snap["needs"] = [{"kind": "permission", "handle": 1, "tool": "Bash", "title": "Check"}]
+        busy_snap["git"] = {"is_repo": True, "files": [{"status": "M", "path": "a.py"}, {"status": "M", "path": "b.py"}]}
+        busy_snap["panel"] = dict(snap["panel"], tabs={"pr_waits": {"count": "1", "rows": [{"text": "example-org/app #1"}]}})
+        state_busy = fleet_deck.DeckState(busy_snap, initial_tab="fleet")
+        busy_90 = fleet_deck.render_lines(state_busy, 90, 24, ansi=False)
+        self.assertEqual(fleet_deck.display_width(busy_90[0]), 90)
+        self.assertEqual(
+            [target[1] for row, _, _, target in state_busy.hits if row == 0 and target[0] == "tab"],
+            expected_tabs,
+        )
+
+        # Large (999) counts with auto-spawn OFF keep all 6 tabs clickable and keep the badge at 80-90 columns.
+        class HighCountState(fleet_deck.DeckState):
+            def tab_counts(self):
+                return {tid: 999 for tid, _, _ in fleet_deck.TABS}
+
+        off_snap = dict(snap, auto_spawn=False, panel=dict(snap["panel"], settings={"auto-spawn": "off"}))
+        for cols in (40, 56, 80, 90, 100, 140):
+            state_999 = HighCountState(off_snap, initial_tab="ops")
+            ansi_999 = fleet_deck.render_lines(state_999, cols, 24, ansi=True)
+            self.assertEqual(fleet_deck.display_width(fleet_deck._ANSI_ESC.sub("", ansi_999[0])), cols, cols)
+            plain_999 = fleet_deck.render_lines(state_999, cols, 24, ansi=False)
+            self.assertEqual(fleet_deck.display_width(plain_999[0]), cols, cols)
+            self.assertEqual(
+                [target[1] for row, _, _, target in state_999.hits if row == 0 and target[0] == "tab"],
+                expected_tabs,
+                cols,
+            )
+            if cols in (80, 90):
+                self.assertIn("Auto-spawn: OFF", plain_999[0], cols)
+                self.assertIn(" 5 Slots ", plain_999[0], cols)
+
+        # Direct _layout_tabs checks at tiny widths below render_lines's 40-column minimum.
+        counts_999 = {tid: 999 for tid, _, _ in fleet_deck.TABS}
+        pills_24, badge_24, lead_24 = fleet_deck._layout_tabs(fleet_deck.TABS, counts_999, "ops", 24, False)
+        self.assertEqual(pills_24, [(tid, f" {num} ") for tid, num, _ in fleet_deck.TABS])
+        self.assertEqual((badge_24, lead_24), ("", 1))
+
+        pills_10, badge_10, lead_10 = fleet_deck._layout_tabs(fleet_deck.TABS, counts_999, "ops", 10, False)
+        self.assertEqual(pills_10, [(tid, f"{num}") for tid, num, _ in fleet_deck.TABS])
+        self.assertEqual((badge_10, lead_10), ("", 0))
+
+    def test_ops_places_remote_systems_below_local_slots_and_before_pr_waits_and_mux(self):
+        snap = {
+            "panel": {
+                "slots": [
+                    {"slot": 1, "state": "held", "holder": "worker-a: build"},
+                    {"slot": 2, "state": "free", "holder": ""},
+                ],
+                "waiters": [
+                    {"holder": "worker-b: ctest", "bot": "worker-b"},
+                ],
+                "tabs": {
+                    "pr_waits": {
+                        "count": "1",
+                        "rows": [
+                            {
+                                "text": "example-org/app #42 · worker-a · 3/4 passed",
+                                "state": "working",
+                                "cells": [
+                                    [{"text": "example-org/app #42"}],
+                                    [{"text": "worker-a"}],
+                                    [{"text": "3/4 passed"}],
+                                ],
+                            }
+                        ],
+                    }
+                },
+                "systems": [
+                    {
+                        "name": "gpu-node",
+                        "host": "192.0.2.10",
+                        "kind": "gpu-builder",
+                        "arch": "x86_64",
+                        "slots": 2,
+                        "status": "online",
+                    },
+                    {
+                        "name": "arm-box",
+                        "host": "192.0.2.11",
+                        "kind": "cpu-builder",
+                        "arch": "aarch64",
+                        "slots": 1,
+                        "status": "busy",
+                    },
+                ],
+            },
+            "mux_sessions": [
+                {"name": "bg-worker", "attached": False, "panes": 2, "working": 1, "blocked": 0},
+            ],
+            "auto_spawn": True,
+        }
+        state = fleet_deck.DeckState(snap, initial_tab="ops")
+        self.assertEqual(
+            [it["kind"] for it in state.ops_items()],
+            ["slot", "slot", "slot_wait", "system", "system", "pr_wait", "mux"],
+        )
+
+        lines = fleet_deck.render_lines(state, 90, 28, ansi=False)
+        self.assertEqual(len(lines), 28)
+        for line in lines:
+            self.assertEqual(fleet_deck.display_width(line), 90, line)
+
+        def row_of(needle):
+            for idx, ln in enumerate(lines):
+                if needle in ln:
+                    return idx
+            self.fail(f"missing {needle!r} in rendered ops tab")
+
+        slot1_row = row_of("Build Slot 1")
+        slot2_row = row_of("Build Slot 2")
+        waiter_row = row_of("Waiting: worker-b")
+        sys_hdr_row = row_of("Remote Systems (2)")
+        gpu_row = row_of("gpu-node")
+        arm_row = row_of("arm-box")
+        pr_row = row_of("example-org/app #42")
+        mux_row = row_of("mux:bg-worker")
+
+        self.assertLess(slot1_row, slot2_row)
+        self.assertLess(slot2_row, waiter_row)
+        self.assertEqual(sys_hdr_row, waiter_row + 1)
+        self.assertLess(sys_hdr_row, gpu_row)
+        self.assertLess(gpu_row, arm_row)
+        self.assertLess(arm_row, pr_row)
+        self.assertLess(pr_row, mux_row)
 
 
 class InstallHooksTest(unittest.TestCase):
