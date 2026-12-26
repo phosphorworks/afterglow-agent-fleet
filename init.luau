@@ -7,6 +7,7 @@
 -- the pane overview, dialogs start agents (including agy and parallel fan-out)
 -- in Git worktrees, an interactive diff overlay sends inline review comments
 -- back to agents, and signals give each pane's state to the rim shader pack.
+local json = require("json")
 local st = require("state")
 local gitMod = require("git")
 local wtMod = require("worktree")
@@ -263,18 +264,28 @@ local function setNeedRows(rows: { extMod.Row })
     State.needRows = rows
     State.needGeneration += 1
 end
--- The pane whose user variable @p link names, or nil.
+-- The pane whose user variable @p link names, or nil. Skips dashboard panes and
+-- prefers focused or active panes when multiple panes share a variable value.
 local function paneOfLink(link: { name: string, value: string }?, terminal: any): any?
     if not link then
         return nil
     end
+    local best: any? = nil
+    local bestScore = -1
     for _, pane in ipairs(terminal.panes or {}) do
+        if deckMod.isDashboardPane(ds, pane.id) then
+            continue
+        end
         local meta = panesMeta[pane.id]
-        if meta and meta.vars[link.name] == link.value then
-            return pane
+        if meta and meta.liveness ~= "gone" and meta.vars[link.name] == link.value then
+            local score = (pane.focused and 100 or 0) + (st.PRIORITY[st.effectiveState(meta)] or 0)
+            if score > bestScore then
+                best = pane
+                bestScore = score
+            end
         end
     end
-    return nil
+    return best
 end
 
 -- The sections of the sidebar from the option `sections`.
@@ -433,10 +444,22 @@ local Async: { [string]: any } = {
     failures = {},
     gitJobCwd = nil,
     ghJobKey = nil,
+    ghBatchKeys = nil,
     lastPortPoll = -999,
+    lastLivenessPoll = -999,
+    livenessStartTick = 0,
     subscanQueue = {},
     lastSubscan = -999,
 }
+
+function Async.dropSubscan(pid: number)
+    Async.jobs["subscan:" .. tostring(pid)] = nil
+    for i = #Async.subscanQueue, 1, -1 do
+        if Async.subscanQueue[i] == pid then
+            table.remove(Async.subscanQueue, i)
+        end
+    end
+end
 
 
 local function jobRunning(name: string): boolean
@@ -486,13 +509,26 @@ local function invalidateGit(cwd: string?, includePr: boolean?)
     if not cwd or cwd == "" then
         return
     end
-    local g = Async.gitCache[cwd]
+    local g = gitMod.lookupByCwd(Async.gitCache, cwd)
+    local targetWt = (g and g.wt_root ~= "") and g.wt_root or nil
+    local targetRepo = (g and g.repo_root ~= "") and g.repo_root or nil
     if g then
         g.tick = -999
         if includePr then
             local key = prKeyFor(g)
             if key and Async.prCache[key] then
                 Async.prCache[key].tick = -999
+            end
+        end
+    end
+    for _, cached in pairs(Async.gitCache) do
+        if cached and cached.is_repo and ((targetWt and cached.wt_root == targetWt) or (targetRepo and cached.repo_root == targetRepo)) then
+            cached.tick = -999
+            if includePr then
+                local key = prKeyFor(cached)
+                if key and Async.prCache[key] then
+                    Async.prCache[key].tick = -999
+                end
             end
         end
     end
@@ -589,6 +625,8 @@ local function flush(out: { any }, terminal: any, limit: number?): number
     local cap = math.min(limit or Lim.MaxEffectsPerCall, Lim.MaxEffectsPerCall)
     local before = #out
     st.prune(panesMeta, terminal)
+    deckMod.syncDashboardTabs(ds, terminal)
+    local dashboardIds = deckMod.dashboardIds(ds)
     overviewMod.sync(overviewState, terminal)
     local left = flushSignals(out, terminal, cap)
 
@@ -681,7 +719,8 @@ local function flush(out: { any }, terminal: any, limit: number?): number
                             local req = firstRequest[paneId]
                             return req and reqMod.summary(req) or nil
                         end,
-                    }
+                    },
+                    dashboardIds
                 )
                 W.sidebarScroll[window.id] = offset
                 W.sidebarRefs[window.id] = refs
@@ -705,7 +744,8 @@ local function flush(out: { any }, terminal: any, limit: number?): number
                     W.inspectorHeights[window.id],
                     W.hovered[inspHoverKey],
                     W.inspectorScroll[window.id] or 0,
-                    needs
+                    needs,
+                    dashboardIds
                 )
                 W.inspectorScroll[window.id] = offset
                 W.inspectorRefs[window.id] = irefs
@@ -729,11 +769,12 @@ local function flush(out: { any }, terminal: any, limit: number?): number
                     W.topbarWidths[window.id],
                     inspectorOn(window.id),
                     extraNeeds,
-                    inspector.needsCount(terminal, panesMeta, needs),
+                    inspector.needsCount(terminal, panesMeta, needs, dashboardIds),
                     sidebarOn(window.id),
                     ds.tab_scroll[window.id],
                     config.dashboard == "tab",
-                    fleetPane and fleetPane.tab_id or nil
+                    fleetPane and fleetPane.tab_id or nil,
+                    dashboardIds
                 )
                 ds.tab_first[window.id] = tbFirst
                 if ds.tab_scroll[window.id] ~= nil then
@@ -742,7 +783,7 @@ local function flush(out: { any }, terminal: any, limit: number?): number
             end
             want("w:" .. w .. ":fleet_topbar", tbSpec, anchor, "fleet_topbar")
 
-            local focusedGit = anchor.cwd and Async.gitCache[anchor.cwd] or nil
+            local focusedGit = anchor.cwd and gitMod.lookupByCwd(Async.gitCache, anchor.cwd) or nil
             local focusedPr = lookupPr(focusedGit)
             local ftSpec = footerOn(window.id)
                 and footer.build(
@@ -761,7 +802,8 @@ local function flush(out: { any }, terminal: any, limit: number?): number
                     W.inspectorRefs[window.id],
                     ds.panel_data,
                     focusedGit,
-                    focusedPr
+                    focusedPr,
+                    dashboardIds
                 )
             want("w:" .. w .. ":fleet_footer", ftSpec or nil, anchor, "fleet_footer")
             want("w:" .. w .. ":fleet_sidebar", sbSpec, anchor, "fleet_sidebar")
@@ -781,9 +823,9 @@ local function flush(out: { any }, terminal: any, limit: number?): number
         local spec = nil
         local colors = themeOf[pane.window]
         -- The dashboard tab is no agent: its pane has no header.
-        if colors and headersOn(pane.window) and ds.dashboard_tab[pane.window] ~= pane.id then
+        if colors and headersOn(pane.window) and not deckMod.isDashboardPane(ds, pane.id) then
             st.useTheme(colors)
-            local g = pane.cwd and Async.gitCache[pane.cwd] or nil
+            local g = pane.cwd and gitMod.lookupByCwd(Async.gitCache, pane.cwd) or nil
             local pr = lookupPr(g)
             local hKey = "pane:" .. tostring(pane.id) .. ":fleet_pane"
             local req = firstRequest[pane.id]
@@ -863,7 +905,7 @@ local function flush(out: { any }, terminal: any, limit: number?): number
             end
         end
     end
-    deckMod.pruneWindows(ds, liveWin)
+    deckMod.pruneWindows(ds, liveWin, livePane)
     return #out - before
 end
 
@@ -973,25 +1015,86 @@ local function maybeStartGh(out: { any }, terminal: any)
         end
         return a.id < b.id
     end)
+    local targets: { { key: string, cwd: string, branch: string } } = {}
+    local seenKeys: { [string]: boolean } = {}
+    local firstCandidate: { key: string, cwd: string, branch: string }? = nil
     for _, pane in ipairs(ordered) do
-        local g = pane.cwd and Async.gitCache[pane.cwd] or nil
+        local g = pane.cwd and gitMod.lookupByCwd(Async.gitCache, pane.cwd) or nil
         local key = prKeyFor(g)
-        if g and key then
+        if g and key and not seenKeys[key] then
             local cached = Async.prCache[key]
             local ttl = config.pr_refresh_seconds
             if cached and cached.status == "unavailable" then
                 ttl = math.max(ttl * 3, 180)
             end
             if not cached or (tick - cached.tick) >= ttl then
+                seenKeys[key] = true
                 local cwd = g.wt_root ~= "" and g.wt_root or pane.cwd
-                local effect = gitMod.ghStatusEffect(packageAssets.gh_probe, cwd, g.label)
-                if addBackground(out, effect) then
-                    Async.jobs.gh = tick
-                    Async.ghJobKey = key
+                local entry = { key = key, cwd = cwd, branch = g.label }
+                if not firstCandidate then
+                    firstCandidate = entry
                 end
-                return
+                -- Keep --targets JSON safely below Afterglow's 4,096-byte argv element cap.
+                table.insert(targets, entry)
+                if #json.encode(targets) > 3800 then
+                    table.remove(targets)
+                    break
+                end
+                if #targets >= 12 then
+                    break
+                end
             end
         end
+    end
+    if #targets == 0 then
+        if firstCandidate then
+            local effect = gitMod.ghStatusEffect(packageAssets.gh_probe, firstCandidate.cwd, firstCandidate.branch)
+            if addBackground(out, effect) then
+                Async.jobs.gh = tick
+                Async.ghJobKey = firstCandidate.key
+            end
+        end
+        return
+    end
+    local effect = gitMod.ghBatchStatusEffect(packageAssets.gh_probe, targets)
+    if addBackground(out, effect) then
+        Async.jobs.gh = tick
+        Async.ghBatchKeys = {}
+        for _, t in ipairs(targets) do
+            table.insert(Async.ghBatchKeys, t.key)
+        end
+    end
+end
+
+function Async.maybeProbeLiveness(out: { any }, terminal: any)
+    local probeScript = packageAssets.liveness_probe
+    if not probeScript or probeScript == "" or jobRunning("liveness") or backedOff("liveness") then
+        return
+    end
+    if (tick - Async.lastLivenessPoll) < 5 then
+        return
+    end
+    local ids: { string } = {}
+    for _, pane in ipairs(terminal.panes or {}) do
+        -- Only probe local, non-mux panes: remote hosts have separate /proc, and
+        -- mux panes use a separate session pane ID space from window pane IDs.
+        local isRemote = (pane.context or "") ~= "" or (pane.session_host or "") ~= ""
+        local isMux = (pane.session or "") ~= "" or pane.session_pane ~= nil
+        if not isRemote and not isMux and not deckMod.isDashboardPane(ds, pane.id) then
+            local meta = panesMeta[pane.id]
+            if meta and (meta.agent ~= "" or meta.state ~= "idle" or #meta.subagent_order > 0) then
+                table.insert(ids, tostring(pane.id))
+            end
+        end
+    end
+    if #ids == 0 then
+        return
+    end
+    local argv = { "python3", "-I", probeScript, "check", "--panes", table.concat(ids, ",") }
+    if addBackground(out, afterglow.exec("liveness-probe", argv, { timeout_ms = 2000, max_bytes = 32768 })) then
+        Async.jobs.liveness = tick
+        Async.lastLivenessPoll = tick
+        Async.livenessStartTick = tick
     end
 end
 
@@ -1321,14 +1424,15 @@ local function firstDetachedAttention(): st.MuxSession?
 end
 
 local function jumpAttentionOrAttach(terminal: any, enterKeyMode: boolean): ({ any }, boolean)
-    if #st.attentionQueue(terminal, panesMeta) > 0 then
-        return triageMod.jumpNext(triage, terminal, panesMeta, enterKeyMode)
+    local dashboardIds = deckMod.dashboardIds(ds)
+    if #st.attentionQueue(terminal, panesMeta, dashboardIds) > 0 then
+        return triageMod.jumpNext(triage, terminal, panesMeta, enterKeyMode, dashboardIds)
     end
     local detached = firstDetachedAttention()
     if detached then
         return { afterglow.mux_attach(detached.name) }, true
     end
-    return triageMod.jumpNext(triage, terminal, panesMeta, false)
+    return triageMod.jumpNext(triage, terminal, panesMeta, false, dashboardIds)
 end
 
 local function appendAll(out: { any }, effects: { any }?)
@@ -1437,7 +1541,7 @@ local function runDiff(
     appendAll(out, resultEffects)
     if followUp == "open_pr" then
         local target = afterglow.panes(fresh, "pane", pane.id)[1] or pane
-        local g = target.cwd and Async.gitCache[target.cwd] or nil
+        local g = target.cwd and gitMod.lookupByCwd(Async.gitCache, target.cwd) or nil
         runOpenOrCreatePr(out, target, target.cwd, lookupPr(g))
     end
     redraw(out, fresh, true)
@@ -1528,13 +1632,14 @@ local function deckHome(): string
 end
 
 -- Opens the interactive Fleet Deck Mission Control overlay on @p initialTab.
-local function openDeck(out: { any }, pane: any, terminal: any, initialTab: string?): string?
+-- Returns (problem, freshTerminal) so callers always redraw against the latest state.
+local function openDeck(out: { any }, pane: any, terminal: any, initialTab: string?): (string?, any?)
     return deckMod.run(deckContext(), out, pane, terminal, initialTab or deckHome())
 end
 
 -- Shows the fleet dashboard as the option `dashboard` says: its pinned tab, or
--- the Fleet Deck overlay on the Fleet tab.
-local function openDashboard(out: { any }, pane: any, terminal: any): string?
+-- the Fleet Deck overlay on the Fleet tab. Returns (problem, freshTerminal).
+local function openDashboard(out: { any }, pane: any, terminal: any): (string?, any?)
     if config.dashboard == "tab" then
         return deckMod.openTab(deckContext(), out, pane, terminal)
     end
@@ -1617,7 +1722,7 @@ local function worktreeContextMenu(
         fakePane.cwd = wtPath
         runDiff(out, fakePane, fresh)
     elseif choice.id == "remove" then
-        local ok, msg, closeEffs = wtMod.remove(anchor, wtPath, branch, fresh)
+        local ok, msg, closeEffs = wtMod.remove(anchor, wtPath, branch, fresh, deckMod.dashboardIds(ds))
         appendAll(out, closeEffs)
         if msg then
             add(out, afterglow.notify("Agent Fleet", msg, anchor))
@@ -1644,9 +1749,10 @@ local function runWorktreeManager(out: { any }, pane: any, terminal: any): strin
         { id = "__new__", title = "+ Create new worktree…" },
         { id = "__fanout__", title = "⚡ Parallel fan-out across worktrees…" },
     }
+    local dashboardIds = deckMod.dashboardIds(ds)
     for idx, wt in ipairs(wts) do
         if not wt.bare then
-            local openPanes = wtMod.panesInWorktree(terminal, wt.path)
+            local openPanes = wtMod.panesInWorktree(terminal, wt.path, wts, dashboardIds)
             local status = #openPanes > 0 and string.format("%d pane%s", #openPanes, #openPanes == 1 and "" or "s") or "idle"
             local mainTag = wt.is_main and " [main]" or ""
             table.insert(items, {
@@ -1670,7 +1776,7 @@ local function runWorktreeManager(out: { any }, pane: any, terminal: any): strin
     if not wt then
         return nil
     end
-    local openPanes = wtMod.panesInWorktree(fresh, wt.path)
+    local openPanes = wtMod.panesInWorktree(fresh, wt.path, wts, deckMod.dashboardIds(ds))
     local actItems = {}
     if #openPanes > 0 then
         table.insert(actItems, { id = "focus", title = "Focus active pane in " .. wt.branch })
@@ -1696,7 +1802,7 @@ local function runWorktreeManager(out: { any }, pane: any, terminal: any): strin
         fake.cwd = wt.path
         runDiff(out, fake, after)
     elseif act.id == "remove" then
-        local ok, msg, closeEffs = wtMod.remove(pane, wt.path, wt.branch, after)
+        local ok, msg, closeEffs = wtMod.remove(pane, wt.path, wt.branch, after, deckMod.dashboardIds(ds))
         appendAll(out, closeEffs)
         if msg then
             add(out, afterglow.notify("Agent Fleet", msg, pane))
@@ -1715,7 +1821,7 @@ local function runGitActions(out: { any }, pane: any, terminal: any): string?
         add(out, afterglow.notify("Agent Fleet", problem, pane))
         return problem
     end
-    local g = Async.gitCache[pane.cwd]
+    local g = gitMod.lookupByCwd(Async.gitCache, pane.cwd)
     local pr = lookupPr(g)
     local items = {
         { id = "diff", title = "Open interactive Diff & Review…" },
@@ -1780,7 +1886,7 @@ local function runPrFeedback(out: { any }, pane: any, terminal: any): string?
         add(out, afterglow.notify("Agent Fleet", problem, pane))
         return problem
     end
-    local g = Async.gitCache[pane.cwd]
+    local g = gitMod.lookupByCwd(Async.gitCache, pane.cwd)
     local cwd = (g and g.wt_root ~= "" and g.wt_root) or pane.cwd
     local branch = g and g.label or nil
     local choice = afterglow.await(afterglow.select(pane, "Send GitHub PR feedback to agent", {
@@ -1999,9 +2105,21 @@ function script.on_pane_closed(ev)
     panesMeta[id] = nil
     State.lastSignal[id] = nil
     Async.jobs["subscan:" .. tostring(id)] = nil
+    W.hovered["pane:" .. tostring(id) .. ":fleet_pane"] = nil
+    for i = #Async.subscanQueue, 1, -1 do
+        if Async.subscanQueue[i] == id then
+            table.remove(Async.subscanQueue, i)
+        end
+    end
+    if ev.pane and ev.pane.window then
+        ds.tab_scroll[ev.pane.window] = nil
+    end
     local out = {}
     if triage.current_pane == id then
         triage.current_pane = nil
+    end
+    if triage.return_pane == id then
+        triage.return_pane = nil
     end
     if menuState.active and menuState.pane_id == id then
         fleetMenu.close(menuState)
@@ -2011,7 +2129,17 @@ function script.on_pane_closed(ev)
 end
 
 function script.on_pane_moved(ev)
-    return redraw({}, ev.terminal)
+    deckMod.syncDashboardTabs(ds, ev.terminal)
+    if ev.pane and ev.pane.window then
+        ds.tab_scroll[ev.pane.window] = nil
+        if triage.active and triage.current_pane == ev.pane.id then
+            triage.window_id = ev.pane.window
+        end
+        if menuState.active and menuState.pane_id == ev.pane.id then
+            menuState.window_id = ev.pane.window
+        end
+    end
+    return redraw({}, ev.terminal, true)
 end
 
 function script.on_tab_switch(ev)
@@ -2109,10 +2237,19 @@ function script.on_command_finished(ev)
         local touchPr = string.find(cmd, "gh%s+pr") ~= nil or string.find(cmd, "git%s+push") ~= nil
         invalidateGit(ev.pane.cwd, touchPr)
     end
+    local meta = panesMeta[ev.pane.id]
+    local hadAgent = meta ~= nil and (meta.source == "agent" or meta.agent ~= "" or #meta.subagent_order > 0)
     if st.isInteractiveCommand(ev.command) then
         reqMod.dropPane(requests, ev.pane.id, "the program ended", tick)
-        st.finishActiveSubagents(panesMeta, ev.pane.id, "idle", nil, tick)
-        Async.jobs["subscan:" .. tostring(ev.pane.id)] = nil
+        Async.dropSubscan(ev.pane.id)
+        local changed, nextState = st.clearAgent(panesMeta, ev.pane.id, tick)
+        return stateChanged(ev, changed, nextState)
+    end
+    local clearedAgent = false
+    if hadAgent then
+        reqMod.dropPane(requests, ev.pane.id, "the program ended", tick)
+        Async.dropSubscan(ev.pane.id)
+        clearedAgent = select(1, st.clearAgent(panesMeta, ev.pane.id, tick))
     end
 
     local nextRaw: st.AgentState = "idle"
@@ -2125,7 +2262,7 @@ function script.on_command_finished(ev)
         msg = string.format("ok (%ds)", math.floor(ev.duration_ms / 1000))
     end
     local changed, nextState = st.setState(panesMeta, ev.pane.id, nextRaw, msg, tick, ev.pane.focused, "shell")
-    return stateChanged(ev, changed, nextState)
+    return stateChanged(ev, changed or clearedAgent, nextState)
 end
 
 function script.on_bell(ev)
@@ -2177,7 +2314,7 @@ local function pruneGitAndPrCache(terminal: any)
     for _, pane in ipairs(terminal.panes) do
         if pane.cwd then
             usedCwd[pane.cwd] = true
-            local g = Async.gitCache[pane.cwd]
+            local g = gitMod.lookupByCwd(Async.gitCache, pane.cwd)
             if g then
                 if g.wt_root ~= "" then
                     usedCwd[g.wt_root] = true
@@ -2251,6 +2388,7 @@ function script.on_timer(ev)
         maybeStartGit(out, ev.terminal)
         maybeStartGh(out, ev.terminal)
         maybePollPorts(out)
+        Async.maybeProbeLiveness(out, ev.terminal)
         maybeScanSubagents(out, ev.terminal, false)
         maybeRunNeeds(out, false)
         maybeRunSources(out, false)
@@ -2318,6 +2456,24 @@ function script.on_result(ev)
         if cwd and Async.gitCache[cwd] then
             Async.gitCache[cwd].stat = (ev.ok and ev.data) and parseShortStat(ev.data.stdout) or ""
         end
+    elseif id == "gh-batch" then
+        jobEnded("gh", ev.ok, config.pr_refresh_seconds)
+        local batchKeys = Async.ghBatchKeys
+        Async.ghBatchKeys = nil
+        if ev.ok and ev.data and type(ev.data.stdout) == "string" then
+            local parsedMap = gitMod.parseGhBatchProbe(ev.data.stdout, tick)
+            for key, parsed in pairs(parsedMap) do
+                if parsed.status == "nogh" then
+                    Async.ghMissing = true
+                end
+                Async.prCache[key] = parsed
+            end
+            for _, key in ipairs(batchKeys or {}) do
+                if not parsedMap[key] then
+                    Async.prCache[key] = gitMod.parseGhProbe("UNAVAILABLE", tick)
+                end
+            end
+        end
     elseif id == "gh-status" then
         jobEnded("gh", ev.ok, config.pr_refresh_seconds)
         local key = Async.ghJobKey
@@ -2328,6 +2484,30 @@ function script.on_result(ev)
                 Async.ghMissing = true
             end
             Async.prCache[key] = parsed
+        end
+    elseif id == "liveness-probe" then
+        jobEnded("liveness", ev.ok, 5)
+        if ev.ok and ev.data and type(ev.data.stdout) == "string" then
+            local decoded = json.decode(ev.data.stdout)
+            local panes = type(decoded) == "table" and type(decoded.panes) == "table" and decoded.panes or nil
+            if panes then
+                for paneIdStr, info in pairs(panes) do
+                    local pid = tonumber(paneIdStr)
+                    local lv = type(info) == "table" and info.liveness or nil
+                    if pid and type(lv) == "string" then
+                        local meta = panesMeta[pid]
+                        if lv == "gone" then
+                            if not (meta and meta.since > (Async.livenessStartTick or 0)) then
+                                reqMod.dropPane(requests, pid, "the agent ended", tick)
+                                Async.dropSubscan(pid)
+                                st.clearAgent(panesMeta, pid, tick)
+                            end
+                        elseif meta then
+                            meta.liveness = lv
+                        end
+                    end
+                end
+            end
         end
     elseif id == "ports-ss" then
         jobEnded("ports", ev.ok, config.port_poll_seconds)
@@ -2462,7 +2642,7 @@ function script.on_result(ev)
         end
         jobEnded("subscan", true, 0)
         local p = ev.data and type(ev.data.text) == "string" and afterglow.panes(ev.terminal, "pane", pid)[1]
-        if not p then
+        if not p or not isClaudePane(p) then
             return nil
         end
         local hasFooter, rows = st.parseClaudeSubagents(ev.data.text)
@@ -2965,23 +3145,27 @@ function script.on_dock_click(ev)
         appendAll(out, fleetMenu.open(menuState, ev.pane))
         return redraw(out, ev.terminal, true)
     elseif (item == "open_deck" or string.sub(item, 1, 10) == "open_deck:") and ev.pane then
+        local term = ev.terminal
         if endModes() then
-            afterglow.await(afterglow.end_key_mode())
+            local _, _, fresh = awaitFresh(afterglow.end_key_mode(), term)
+            term = fresh
         end
         local deckTab = string.match(item, "^open_deck:(%a+)$")
         if not deckTab and config.dashboard == "tab" then
             -- The Deck button shows the dashboard tab. The Deck overlay stays on its key and its command.
-            openDashboard(out, ev.pane, ev.terminal)
-            return redraw(out, ev.terminal, true)
+            local _, freshTerm = openDashboard(out, ev.pane, term)
+            return redraw(out, freshTerm, true)
         end
-        openDeck(out, ev.pane, ev.terminal, deckTab)
+        openDeck(out, ev.pane, term, deckTab)
         return out
     elseif item == "open_dashboard" and ev.pane then
+        local term = ev.terminal
         if endModes() then
-            afterglow.await(afterglow.end_key_mode())
+            local _, _, fresh = awaitFresh(afterglow.end_key_mode(), term)
+            term = fresh
         end
-        openDashboard(out, ev.pane, ev.terminal)
-        return redraw(out, ev.terminal, true)
+        local _, freshTerm = openDashboard(out, ev.pane, term)
+        return redraw(out, freshTerm, true)
     elseif item == "tab_scroll_left" then
         local cur = ds.tab_scroll[ev.window] or ds.tab_first[ev.window] or 1
         ds.tab_scroll[ev.window] = math.max(1, cur - 1)
@@ -3143,12 +3327,12 @@ function script.on_dock_click(ev)
         invalidateGit(ev.pane.cwd, true)
         return redraw(out, nil)
     elseif (item == "insp_pr_open" or item == "insp_pr_create") and ev.pane and ev.pane.cwd then
-        local g = Async.gitCache[ev.pane.cwd]
+        local g = gitMod.lookupByCwd(Async.gitCache, ev.pane.cwd)
         local cwd = (g and g.wt_root ~= "" and g.wt_root) or ev.pane.cwd
         runOpenOrCreatePr(out, ev.pane, cwd, lookupPr(g))
         return redraw(out, nil)
     elseif item == "insp_send_ci" and ev.pane and ev.pane.cwd then
-        local g = Async.gitCache[ev.pane.cwd]
+        local g = gitMod.lookupByCwd(Async.gitCache, ev.pane.cwd)
         local cwd = (g and g.wt_root ~= "" and g.wt_root) or ev.pane.cwd
         local effs, err = gitMod.sendGhFeedbackToPane(ev.pane, packageAssets.gh_probe, "failed-logs", cwd, g and g.label or nil, nil, config.review_submit_mode)
         appendAll(out, effs)
@@ -3157,7 +3341,7 @@ function script.on_dock_click(ev)
         end
         return out
     elseif item == "insp_send_comments" and ev.pane and ev.pane.cwd then
-        local g = Async.gitCache[ev.pane.cwd]
+        local g = gitMod.lookupByCwd(Async.gitCache, ev.pane.cwd)
         local cwd = (g and g.wt_root ~= "" and g.wt_root) or ev.pane.cwd
         local effs, err = gitMod.sendGhFeedbackToPane(ev.pane, packageAssets.gh_probe, "pr-comments", cwd, g and g.label or nil, nil, config.review_submit_mode)
         appendAll(out, effs)
@@ -3186,7 +3370,7 @@ function script.on_dock_click(ev)
         local cIdx = tonumber(string.match(item, "^ichk:(%d+)$") or "")
         if cIdx and irefs.checks[cIdx] then
             local chk = irefs.checks[cIdx]
-            local g = ev.pane.cwd and Async.gitCache[ev.pane.cwd] or nil
+            local g = ev.pane.cwd and gitMod.lookupByCwd(Async.gitCache, ev.pane.cwd) or nil
             local cwd = (g and g.wt_root ~= "" and g.wt_root) or ev.pane.cwd
             if ev.button == "right" then
                 local mItems = {}
@@ -3441,7 +3625,7 @@ end
 local function overviewKey(ev: any): { any }?
     local targetWin = overviewState.window_id or (ev.pane and ev.pane.window) or ev.terminal.active_window
     local target = ev.pane and afterglow.panes(ev.terminal, "pane", ev.pane)[1]
-    local effects, handled, followUp = overviewMod.handleKey(overviewState, ev, panesMeta, keybinds, config)
+    local effects, handled, followUp = overviewMod.handleKey(overviewState, ev, panesMeta, keybinds, config, deckMod.dashboardIds(ds))
     if not handled then
         return nil
     end
@@ -3497,7 +3681,7 @@ function script.on_key(ev)
         return overviewKey(ev)
     end
     if triage.active then
-        local effects, handled, followUp = triageMod.handleKey(triage, ev, panesMeta, config, requests, tick)
+        local effects, handled, followUp = triageMod.handleKey(triage, ev, panesMeta, config, requests, tick, deckMod.dashboardIds(ds))
         if not handled then
             return nil
         end
@@ -3932,7 +4116,7 @@ local function focusNeed(ev: any): { any }
     if open[1] then
         pane = afterglow.panes(terminal, "pane", open[1].pane_id)[1]
     end
-    pane = pane or inspector.blockedWithoutRequest(terminal, panesMeta, open)[1]
+    pane = pane or inspector.blockedWithoutRequest(terminal, panesMeta, open, deckMod.dashboardIds(ds))[1]
     if not pane then
         for _, row in ipairs(State.needRows) do
             pane = paneOfRow(row, terminal)
@@ -3965,11 +4149,11 @@ function script.run_command(command, ev)
         if config.dashboard == "off" then
             return fail(ev, "dashboard: the dashboard option is off. Run deck fleet for the overlay", 2)
         end
-        local err = openDashboard(out, target, ev.terminal)
+        local err, freshTerm = openDashboard(out, target, ev.terminal)
         if err then
             appendAll(out, fail(ev, err))
         end
-        return redraw(out, ev.terminal, true)
+        return redraw(out, freshTerm, true)
     elseif command == "deck" or command == "tasks" then
         if not target then
             return fail(ev, Lim.NoPane)

@@ -273,6 +273,12 @@ function M.parseRows(stdout: any): ({ Row }?, string?, Meta)
         if not title then
             return nil, "row " .. tostring(i) .. " has no title", meta
         end
+        -- Prune rows that an external provider explicitly marks as gone/ended.
+        local rawLive = type(raw.liveness) == "string" and string.lower(raw.liveness) or ""
+        local rawState = type(raw.state) == "string" and string.lower(raw.state) or ""
+        if raw.ended == true or rawLive == "gone" or rawState == "gone" then
+            continue
+        end
         local row: Row = {
             title = title,
             title_spans = titleSpans,

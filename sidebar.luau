@@ -7,6 +7,7 @@
 local st = require("state")
 local gitMod = require("git")
 local extMod = require("external")
+local wtMod = require("worktree")
 local T = st.THEME
 
 local M = {}
@@ -105,10 +106,7 @@ local function sectionHeader(title: string, count: number, color: string)
 end
 
 local function cleanPath(p: string?): string
-    if type(p) ~= "string" then
-        return ""
-    end
-    return (string.gsub(p, "/+$", ""))
+    return wtMod.normalizePath(p)
 end
 
 -- What a section needs to know of the panes that its rows link: the pane
@@ -573,7 +571,8 @@ local function buildWorktreeSections(
     panesMeta: { [number]: st.PaneMeta },
     gitCache: { [string]: gitMod.GitInfo },
     prCache: { [string]: gitMod.PrInfo }?,
-    attentionIds: { [number]: boolean },
+    excludeIds: { [number]: boolean },
+    dashboardIds: { [number]: boolean }?,
     innerW: number,
     hoveredItem: string?,
     tick: number,
@@ -584,6 +583,7 @@ local function buildWorktreeSections(
         branch: string,
         is_main: boolean,
         panes: { any },
+        occupied_pane: any?,
         git: gitMod.GitInfo?,
         has_focused: boolean,
     }
@@ -599,6 +599,7 @@ local function buildWorktreeSections(
     local repoMap: { [string]: RepoGroup } = {}
     local repoOrder: { string } = {}
     local nonGitPanes: { any } = {}
+    local seenPane: { [number]: boolean } = {}
     local anyRepo = false
 
     local function ensureRepo(root: string, name: string, sampleCwd: string): RepoGroup
@@ -628,7 +629,8 @@ local function buildWorktreeSections(
                 branch = branch,
                 is_main = isMain,
                 panes = {},
-                git = gitCache[key],
+                occupied_pane = nil,
+                git = gitMod.lookupByCwd(gitCache, key),
                 has_focused = false,
             }
             repo.wt_map[key] = w
@@ -645,15 +647,17 @@ local function buildWorktreeSections(
     end
 
     -- First register every repo and worktree known from live panes that are not
-    -- already shown in NEEDS ATTENTION or a provider section (e.g. BOTS).
+    -- already shown in NEEDS ATTENTION, a provider section (e.g. BOTS), or a dashboard tab.
     for _, pane in ipairs(terminal.panes or {}) do
-        if attentionIds[pane.id] then
+        if seenPane[pane.id] or excludeIds[pane.id] then
             continue
         end
-        local g = pane.cwd and gitCache[pane.cwd] or nil
+        seenPane[pane.id] = true
+        local g = gitMod.lookupByCwd(gitCache, pane.cwd)
         if g and g.is_repo and g.repo_root ~= "" then
             anyRepo = true
-            local repo = ensureRepo(g.repo_root, g.repo_name, pane.cwd)
+            local sampleCwd = g.wt_root ~= "" and g.wt_root or pane.cwd
+            local repo = ensureRepo(g.repo_root, g.repo_name, sampleCwd)
             local wtKey = cleanPath(g.wt_root ~= "" and g.wt_root or pane.cwd)
             local wt = ensureWt(repo, wtKey, g.label, wtKey == cleanPath(g.repo_root))
             wt.git = g
@@ -673,25 +677,65 @@ local function buildWorktreeSections(
         end
     end
 
+    -- Also register repos, worktrees, and sibling worktrees for panes shown in
+    -- NEEDS ATTENTION or provider sections (never dashboard tabs) BEFORE the
+    -- empty-repo check, so their repo/worktree stays visible and occupied instead
+    -- of dropping worktree mode or showing falsely "idle".
+    for _, pane in ipairs(terminal.panes or {}) do
+        if excludeIds[pane.id] and not (dashboardIds and dashboardIds[pane.id]) then
+            local g = gitMod.lookupByCwd(gitCache, pane.cwd)
+            if g and g.is_repo and g.repo_root ~= "" then
+                anyRepo = true
+                local sampleCwd = g.wt_root ~= "" and g.wt_root or pane.cwd
+                local repo = ensureRepo(g.repo_root, g.repo_name, sampleCwd)
+                local wtKey = cleanPath(g.wt_root ~= "" and g.wt_root or pane.cwd)
+                local wt = ensureWt(repo, wtKey, g.label, wtKey == cleanPath(g.repo_root))
+                wt.git = wt.git or g
+                local isFocused = pane.focused and pane.window == window.id
+                if #wt.panes == 0 and (not wt.occupied_pane or isFocused) then
+                    wt.occupied_pane = pane
+                end
+                if isFocused then
+                    repo.has_focused = true
+                    wt.has_focused = true
+                end
+                for _, wInfo in ipairs(g.worktrees or {}) do
+                    if not wInfo.bare and wInfo.path ~= "" then
+                        ensureWt(repo, wInfo.path, wInfo.branch, wInfo.is_main)
+                    end
+                end
+            end
+        end
+    end
+
     if not anyRepo then
         return false
     end
 
-    -- Sort repos: focused repo first, then alphabetically.
+    -- Sort repos stably: focused repo first, then alphabetically, then repo_root tie-breaker.
     table.sort(repoOrder, function(a, b)
         local ra, rb = repoMap[a], repoMap[b]
         if ra.has_focused ~= rb.has_focused then
             return ra.has_focused
         end
-        return string.lower(ra.repo_name) < string.lower(rb.repo_name)
+        local na, nb = string.lower(ra.repo_name), string.lower(rb.repo_name)
+        if na ~= nb then
+            return na < nb
+        end
+        return a < b
     end)
 
     local nextWtHandle = 1
     local nextRepoHandle = 1
+    local renderedRepos = 0
 
-    for rIdx, rKey in ipairs(repoOrder) do
+    for _, rKey in ipairs(repoOrder) do
         local repo = repoMap[rKey]
-        if rIdx > 1 then
+        if #repo.wt_order == 0 then
+            continue
+        end
+        renderedRepos += 1
+        if renderedRepos > 1 then
             pushBody(blankLine())
         end
         local rh = nextRepoHandle
@@ -709,7 +753,7 @@ local function buildWorktreeSections(
             { text = " ", bg = T.sidebar_bg },
         }))
 
-        -- Sort worktrees: focused first, then active panes, then main, then branch name.
+        -- Sort worktrees stably: focused first, active panes, occupied in another section, main, branch, path.
         table.sort(repo.wt_order, function(a, b)
             local wa, wb = repo.wt_map[a], repo.wt_map[b]
             if wa.has_focused ~= wb.has_focused then
@@ -719,17 +763,39 @@ local function buildWorktreeSections(
             if actA ~= actB then
                 return actA
             end
+            local occA, occB = wa.occupied_pane ~= nil, wb.occupied_pane ~= nil
+            if occA ~= occB then
+                return occA
+            end
             if wa.is_main ~= wb.is_main then
                 return wa.is_main
             end
-            return string.lower(wa.branch) < string.lower(wb.branch)
+            local ba, bb = string.lower(wa.branch), string.lower(wb.branch)
+            if ba ~= bb then
+                return ba < bb
+            end
+            return a < b
         end)
 
         for _, wKey in ipairs(repo.wt_order) do
             local wt = repo.wt_map[wKey]
+            table.sort(wt.panes, function(a, b)
+                local fa = a.focused == true and a.window == window.id
+                local fb = b.focused == true and b.window == window.id
+                if fa ~= fb then
+                    return fa
+                end
+                local pa = st.PRIORITY[st.paneState(a, panesMeta[a.id])] or 0
+                local pb = st.PRIORITY[st.paneState(b, panesMeta[b.id])] or 0
+                if pa ~= pb then
+                    return pa > pb
+                end
+                return a.id < b.id
+            end)
             local wh = nextWtHandle
             nextWtHandle += 1
-            local primaryPane = wt.panes[1]
+            local primaryPane = wt.panes[1] or wt.occupied_pane
+            local hasPane = #wt.panes > 0 or wt.occupied_pane ~= nil
             refs.worktrees[wh] = {
                 path = wt.path,
                 branch = wt.branch,
@@ -755,6 +821,9 @@ local function buildWorktreeSections(
                 rightText = statStr
                 insPart = string.match(statStr, "(%+%d+)")
                 delPart = string.match(statStr, "(%-%d+)")
+            elseif #wt.panes == 0 and wt.occupied_pane ~= nil then
+                rightText = "active"
+                rightFg = T.accent
             elseif #wt.panes == 0 then
                 rightText = wt.is_main and "main" or "idle"
             elseif wt.is_main then
@@ -762,13 +831,13 @@ local function buildWorktreeSections(
             end
 
             local rightW = st.displayWidth(rightText)
-            local brIcon = #wt.panes > 0 and "⎇ " or "◇ "
-            local brIconFg = #wt.panes > 0 and T.accent or T.text_subtle
-            local brFg = wtHover and T.text_strong or (#wt.panes > 0 and T.text or T.text_muted)
+            local brIcon = hasPane and "⎇ " or "◇ "
+            local brIconFg = hasPane and T.accent or T.text_subtle
+            local brFg = wtHover and T.text_strong or (hasPane and T.text or T.text_muted)
             local brMax = math.max(4, innerW - 5 - (rightW > 0 and (rightW + 2) or 1))
             local brLine = {
                 { text = "  ", bg = wtBg, item = wtItem },
-                { text = brIcon, fg = brIconFg, bg = wtBg, bold = #wt.panes > 0, item = wtItem },
+                { text = brIcon, fg = brIconFg, bg = wtBg, bold = hasPane, item = wtItem },
                 { text = st.truncate(wt.branch ~= "" and wt.branch or st.basename(wt.path), brMax), fg = brFg, bg = wtBg, bold = wt.has_focused, item = wtItem },
                 { spacer = true, bg = wtBg, item = wtItem },
             }
@@ -790,6 +859,10 @@ local function buildWorktreeSections(
                 pushPaneRow(pushBody, row)
             end
         end
+    end
+
+    if renderedRepos == 0 then
+        return false
     end
 
     if #nonGitPanes > 0 then
@@ -821,7 +894,8 @@ function M.build(
     sidebarMode: string?,
     prCache: { [string]: gitMod.PrInfo }?,
     sections: { extMod.Source }?,
-    ctx: SectionContext?
+    ctx: SectionContext?,
+    dashboardIds: { [number]: boolean }?
 ): (any, number, SidebarRefs)
     local w = math.max(18, math.min(80, size))
     local innerW = math.max(17, math.min(w, layoutCols or w)) - 1
@@ -856,7 +930,7 @@ function M.build(
     end
 
     -- 1. Panes and detached sessions that need attention (always pinned at top)
-    local queue = st.attentionQueue(terminal, panesMeta)
+    local queue = st.attentionQueue(terminal, panesMeta, dashboardIds)
     local detachedAttention = {}
     local detachedNormal = {}
     for _, sess in ipairs(muxSessions) do
@@ -888,7 +962,7 @@ function M.build(
         pushBody(sectionHeader("NEEDS ATTENTION", totalAttention, hasBlocked and st.COLORS.blocked.text or st.COLORS.error.text))
         for _, entry in ipairs(queue) do
             attentionIds[entry.pane.id] = true
-            local g = entry.pane.cwd and gitCache[entry.pane.cwd] or nil
+            local g = gitMod.lookupByCwd(gitCache, entry.pane.cwd)
             local pr = lookupPr(prCache, g)
             local row = paneRow(terminal, entry.pane, entry.meta, innerW, hoveredItem, g, pr, tick, true, "")
             pushPaneRow(pushBody, row)
@@ -931,6 +1005,11 @@ function M.build(
     for pid, v in pairs(attentionIds) do
         excludeIds[pid] = v
     end
+    for pid, v in pairs(dashboardIds or {}) do
+        if v then
+            excludeIds[pid] = true
+        end
+    end
     for _, section in ipairs(sections or {}) do
         if ctx then
             for _, row in ipairs(section.rows) do
@@ -951,7 +1030,7 @@ function M.build(
     -- Bot-linked panes are excluded so they appear only once (under BOTS).
     local drewWorktrees = false
     if mode == "worktree" then
-        drewWorktrees = buildWorktreeSections(pushBody, terminal, window, panesMeta, gitCache, prCache, excludeIds, innerW, hoveredItem, tick, refs)
+        drewWorktrees = buildWorktreeSections(pushBody, terminal, window, panesMeta, gitCache, prCache, excludeIds, dashboardIds, innerW, hoveredItem, tick, refs)
     end
 
     if not drewWorktrees then
@@ -970,7 +1049,7 @@ function M.build(
         if #thisWin > 0 then
             pushBody(sectionHeader("WORKSPACE", #thisWin, T.accent))
             for _, pane in ipairs(thisWin) do
-                local g = pane.cwd and gitCache[pane.cwd] or nil
+                local g = gitMod.lookupByCwd(gitCache, pane.cwd)
                 local pr = lookupPr(prCache, g)
                 local row = paneRow(terminal, pane, panesMeta[pane.id], innerW, hoveredItem, g, pr, tick, false, "")
                 pushPaneRow(pushBody, row)
@@ -983,7 +1062,7 @@ function M.build(
             end
             pushBody(sectionHeader("OTHER WINDOWS", #otherWin, T.text_muted))
             for _, pane in ipairs(otherWin) do
-                local g = pane.cwd and gitCache[pane.cwd] or nil
+                local g = gitMod.lookupByCwd(gitCache, pane.cwd)
                 local pr = lookupPr(prCache, g)
                 local row = paneRow(terminal, pane, panesMeta[pane.id], innerW, hoveredItem, g, pr, tick, false, "")
                 pushBody(row.primary)

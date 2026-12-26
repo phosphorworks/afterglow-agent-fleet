@@ -47,6 +47,8 @@ export type PaneMeta = {
     context: number,
     -- The agent_* user variables of the pane, which a row of a command can name its pane by.
     vars: { [string]: string },
+    -- Ground-truth liveness classification ("works", "waits", "quiet", "gone") when probed.
+    liveness: string?,
     since: number,
     unread: boolean,
     subagents: { [string]: SubagentMeta },
@@ -323,6 +325,7 @@ function M.ensure(panesMeta: { [number]: PaneMeta }, paneId: number, tick: numbe
             step = "",
             context = -1,
             vars = {},
+            liveness = nil,
             since = tick,
             unread = false,
             subagents = {},
@@ -1059,6 +1062,9 @@ function M.setState(
         entry.since = tick
     end
     entry.source = source or "agent"
+    if entry.source == "agent" then
+        entry.liveness = nil
+    end
     if text ~= nil then
         entry.text = M.cleanText(text)
     elseif changed then
@@ -1071,6 +1077,44 @@ function M.setState(
         entry.unread = false
     end
     return nextEff ~= prevEff, nextEff
+end
+
+-- Clears agent identity, state, subagents and transient variables when an agent
+-- exits, finishes its session, or is found gone by ground-truth liveness checks.
+function M.clearAgent(panesMeta: { [number]: PaneMeta }, paneId: number, tick: number): (boolean, AgentState)
+    local entry = panesMeta[paneId]
+    if not entry then
+        return false, "idle"
+    end
+    local prevEff = M.effectiveState(entry)
+    local hadInfo = entry.agent ~= ""
+        or entry.text ~= ""
+        or entry.step ~= ""
+        or entry.progress ~= ""
+        or entry.context >= 0
+        or entry.pr ~= ""
+        or entry.port ~= ""
+        or entry.unread
+        or #entry.subagent_order > 0
+        or next(entry.vars) ~= nil
+    entry.state = "idle"
+    entry.source = "shell"
+    entry.text = ""
+    entry.agent = ""
+    entry.pr = ""
+    entry.port = ""
+    entry.progress = ""
+    entry.step = ""
+    entry.context = -1
+    entry.vars = {}
+    entry.liveness = nil
+    entry.unread = false
+    entry.subagents = {}
+    entry.subagent_order = {}
+    if prevEff ~= "idle" or hadInfo then
+        entry.since = tick
+    end
+    return prevEff ~= "idle", "idle"
 end
 
 function M.prune(panesMeta: { [number]: PaneMeta }, terminal: any)
@@ -1365,6 +1409,9 @@ end
 
 function M.paneState(pane: any, meta: PaneMeta?): AgentState
     if meta then
+        if meta.liveness == "gone" then
+            return "idle"
+        end
         return M.effectiveState(meta)
     end
     local s = M.initialPaneState(pane)
@@ -1389,11 +1436,14 @@ function M.tabState(terminal: any, tabId: number, panesMeta: { [number]: PaneMet
 end
 
 -- Panes that need user attention (blocked, error, or unread done), sorted by priority then age.
-function M.attentionQueue(terminal: any, panesMeta: { [number]: PaneMeta }): { any }
+function M.attentionQueue(terminal: any, panesMeta: { [number]: PaneMeta }, excludeIds: { [number]: boolean }?): { any }
     local list = {}
     for _, pane in ipairs(terminal.panes) do
+        if excludeIds and excludeIds[pane.id] then
+            continue
+        end
         local meta = panesMeta[pane.id]
-        if meta then
+        if meta and meta.liveness ~= "gone" then
             local eff = M.effectiveState(meta)
             local needs = eff == "blocked" or eff == "error" or (eff == "done" and meta.unread)
             if needs then
@@ -1415,14 +1465,17 @@ function M.attentionQueue(terminal: any, panesMeta: { [number]: PaneMeta }): { a
     return list
 end
 
-function M.counts(terminal: any, panesMeta: { [number]: PaneMeta })
+function M.counts(terminal: any, panesMeta: { [number]: PaneMeta }, excludeIds: { [number]: boolean }?)
     local c = { attention = 0, blocked = 0, error = 0, working = 0, done = 0, idle = 0, total = 0, subagents = 0 }
     for _, pane in ipairs(terminal.panes) do
+        if excludeIds and excludeIds[pane.id] then
+            continue
+        end
         local meta = panesMeta[pane.id]
-        local stName = M.paneState(pane, meta)
+        local stName = (meta and meta.liveness == "gone") and "idle" or M.paneState(pane, meta)
         c[stName] = (c[stName] or 0) + 1
         c.total += 1
-        c.subagents += M.activeSubagentCount(meta)
+        c.subagents += (meta and meta.liveness == "gone") and 0 or M.activeSubagentCount(meta)
         if stName == "blocked" or stName == "error" then
             c.attention += 1
         end

@@ -55,10 +55,11 @@ local function rightRuns(
     activeMode: string?,
     inspectorOpen: boolean?,
     extraNeeds: number,
-    tabEntries: number
+    tabEntries: number,
+    excludeIds: { [number]: boolean }?
 ): { any }
     local runs = {}
-    local counts = st.counts(terminal, panesMeta)
+    local counts = st.counts(terminal, panesMeta, excludeIds)
     counts.blocked += extraNeeds
     counts.attention += extraNeeds
     local inTab = tabEntries
@@ -168,7 +169,8 @@ function M.build(
     sidebarOpen: boolean?,
     scrollStart: number?,
     fleetPinned: boolean?,
-    fleetTab: number?
+    fleetTab: number?,
+    excludeIds: { [number]: boolean }?
 ): (any, number)
     local runs = {}
     local cols = dockCols or window.cols or 100
@@ -186,7 +188,7 @@ function M.build(
     table.insert(runs, { text = "│", fg = T.border, bg = T.bar_bg })
 
     -- Measure right side first so many tabs never push controls off screen.
-    local right = rightRuns(terminal, panesMeta, muxSessions, hoveredItem, activeMode, inspectorOpen, extraNeeds or 0, tabEntries or 0)
+    local right = rightRuns(terminal, panesMeta, muxSessions, hoveredItem, activeMode, inspectorOpen, extraNeeds or 0, tabEntries or 0, excludeIds)
     local addButton = 4 -- " " and " + "
     local tabAvail = math.max(0, cols - st.displayWidth(sbIcon) - 1 - addButton - runsWidth(right) - 1)
 

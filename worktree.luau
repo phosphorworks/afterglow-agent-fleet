@@ -22,6 +22,71 @@ local function trim(s: string?): string
     return string.match(s or "", "^%s*(.-)%s*$") or ""
 end
 
+-- Resolves "." and ".." path segments and removes trailing slashes.
+function M.normalizePath(path: string?): string
+    if type(path) ~= "string" or path == "" then
+        return ""
+    end
+    local isAbs = string.sub(path, 1, 1) == "/"
+    local parts: { string } = {}
+    for seg in string.gmatch(path, "[^/]+") do
+        if seg == "." then
+            -- skip
+        elseif seg == ".." then
+            if #parts > 0 and parts[#parts] ~= ".." then
+                table.remove(parts)
+            elseif not isAbs then
+                table.insert(parts, "..")
+            end
+        else
+            table.insert(parts, seg)
+        end
+    end
+    local joined = table.concat(parts, "/")
+    if isAbs then
+        return "/" .. joined
+    end
+    return joined
+end
+
+-- Whether @p candidate equals @p root or lies inside @p root on a directory boundary.
+function M.pathContains(root: string, candidate: string): boolean
+    local cleanRoot = M.normalizePath(root)
+    local cleanCand = M.normalizePath(candidate)
+    if cleanRoot == "" or cleanCand == "" then
+        return false
+    end
+    if cleanCand == cleanRoot then
+        return true
+    end
+    if cleanRoot == "/" then
+        return string.sub(cleanCand, 1, 1) == "/"
+    end
+    local prefix = cleanRoot .. "/"
+    return string.sub(cleanCand, 1, #prefix) == prefix
+end
+
+-- Returns the deepest (most specific) non-bare worktree whose path encompasses @p cwd.
+-- Nested worktrees (such as repo/.worktrees/feat) always take precedence over the main checkout.
+function M.enclosingWorktree(cwd: string?, worktrees: { gitMod.WorktreeEntry }?): gitMod.WorktreeEntry?
+    local cleanCwd = M.normalizePath(cwd)
+    if cleanCwd == "" or type(worktrees) ~= "table" then
+        return nil
+    end
+    local best: gitMod.WorktreeEntry? = nil
+    local bestLen = -1
+    for _, wt in ipairs(worktrees) do
+        if not wt.bare and type(wt.path) == "string" and wt.path ~= "" then
+            local cleanWt = M.normalizePath(wt.path)
+            if M.pathContains(cleanWt, cleanCwd) and #cleanWt > bestLen then
+                best = wt
+                bestLen = #cleanWt
+            end
+        end
+    end
+    return best
+end
+
 local function gitError(err: any?, res: any?): string
     local stderr = res and res.data and res.data.stderr
     if type(stderr) == "string" then
@@ -58,7 +123,7 @@ function M.repoRoot(cwd: string): (string?, string?)
             table.insert(lines, t)
         end
     end
-    local top = lines[1]
+    local top = lines[1] and M.normalizePath(lines[1]) or nil
     local common = lines[2]
     if not top or top == "" then
         return nil, "Not inside a Git repository"
@@ -66,11 +131,12 @@ function M.repoRoot(cwd: string): (string?, string?)
     if not common or common == "" or common == ".git" then
         return top, nil
     end
-    -- Resolve relative common dir against cwd, then strip trailing /.git.
+    -- Resolve relative common dir (such as "../.git" from a subdirectory) and strip trailing /.git.
     local absCommon = common
     if string.sub(absCommon, 1, 1) ~= "/" then
         absCommon = cwd .. "/" .. absCommon
     end
+    absCommon = M.normalizePath(absCommon)
     local stripped = string.match(absCommon, "^(.-)/%.git/?$")
     if stripped and stripped ~= "" then
         return stripped, nil
@@ -160,11 +226,12 @@ function M.listWorktrees(cwd: string): ({ gitMod.WorktreeEntry }, string?)
         elseif cur.detached or br == "" then
             br = "(detached:" .. string.sub(cur.head or "", 1, 7) .. ")"
         end
+        local cleanCur = M.normalizePath(cur.path)
         table.insert(list, {
-            path = cur.path,
+            path = cleanCur,
             branch = br,
-            is_main = cur.path == root or #list == 0,
-            is_current = cur.path == cwd,
+            is_main = cleanCur == root or #list == 0,
+            is_current = false,
             head = string.sub(cur.head or "", 1, 7),
             bare = cur.bare == true,
         })
@@ -187,6 +254,10 @@ function M.listWorktrees(cwd: string): ({ gitMod.WorktreeEntry }, string?)
         end
     end
     flush()
+    local enclosing = M.enclosingWorktree(cwd, list)
+    if enclosing then
+        enclosing.is_current = true
+    end
     return list, nil
 end
 
@@ -245,14 +316,32 @@ function M.create(
     return wtPath, nil
 end
 
--- Finds panes whose working directory is inside @p wtPath.
-function M.panesInWorktree(terminal: any, wtPath: string): { any }
+-- Finds panes whose working directory belongs to @p wtPath. When @p allWorktrees
+-- is provided, panes inside a more-specific nested worktree (e.g. .worktrees/feat)
+-- are excluded so no pane is owned by two worktrees at once.
+function M.panesInWorktree(
+    terminal: any,
+    wtPath: string,
+    allWorktrees: { gitMod.WorktreeEntry }?,
+    excludeIds: { [number]: boolean }?
+): { any }
     local out = {}
-    local clean = string.gsub(wtPath, "/+$", "")
-    local prefix = clean .. "/"
+    local clean = M.normalizePath(wtPath)
+    if clean == "" then
+        return out
+    end
     for _, pane in ipairs((terminal and terminal.panes) or {}) do
-        local cwd = type(pane.cwd) == "string" and string.gsub(pane.cwd, "/+$", "") or ""
-        if cwd == clean or string.sub(cwd, 1, #prefix) == prefix then
+        if excludeIds and excludeIds[pane.id] then
+            continue
+        end
+        local cwd = type(pane.cwd) == "string" and M.normalizePath(pane.cwd) or ""
+        if M.pathContains(clean, cwd) then
+            if type(allWorktrees) == "table" and #allWorktrees > 0 then
+                local owner = M.enclosingWorktree(cwd, allWorktrees)
+                if owner and M.normalizePath(owner.path) ~= clean then
+                    continue
+                end
+            end
             table.insert(out, pane)
         end
     end
@@ -261,20 +350,27 @@ end
 
 -- Safely removes a linked worktree after confirmation, optionally deleting its
 -- local branch and closing panes rooted inside it.
-function M.remove(pane: any, wtPath: string, branch: string?, terminal: any): (boolean, string?, { any })
+function M.remove(
+    pane: any,
+    wtPath: string,
+    branch: string?,
+    terminal: any,
+    excludeIds: { [number]: boolean }?
+): (boolean, string?, { any })
     local root, rootErr = M.repoRoot(wtPath)
     if not root then
         return false, rootErr or "Could not locate repository", {}
     end
-    local cleanWt = string.gsub(wtPath, "/+$", "")
-    local cleanRoot = string.gsub(root, "/+$", "")
+    local cleanWt = M.normalizePath(wtPath)
+    local cleanRoot = M.normalizePath(root)
     if cleanWt == cleanRoot then
         return false, "Cannot remove the primary repository checkout", {}
     end
 
     local statusData = runGit("wt-dirty", wtPath, { "status", "--porcelain" }, 3000)
     local isDirty = statusData ~= nil and trim(statusData.stdout) ~= ""
-    local openPanes = M.panesInWorktree(terminal, wtPath)
+    local allWts = M.listWorktrees(root)
+    local openPanes = M.panesInWorktree(terminal, wtPath, allWts, excludeIds)
 
     local title = "Remove worktree " .. st.truncate(branch or st.basename(wtPath), 40)
     if isDirty then
@@ -328,7 +424,7 @@ function M.remove(pane: any, wtPath: string, branch: string?, terminal: any): (b
 
     local closeEffects = {}
     local latestTerm = (fresh and fresh.terminal) or terminal
-    local remainingPanes = M.panesInWorktree(latestTerm, wtPath)
+    local remainingPanes = M.panesInWorktree(latestTerm, wtPath, allWts, excludeIds)
     local totalPanes = latestTerm and #(latestTerm.panes or {}) or 0
     -- Close panes inside the removed worktree, leaving at least one pane alive in the app.
     for _, p in ipairs(remainingPanes) do

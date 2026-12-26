@@ -152,8 +152,14 @@ local function statusPills(
         local botsRunning = (counts and tonumber(counts.bots_running)) or 0
         if botsRunning == 0 and type(panelData.bots) == "table" then
             for _, b in ipairs(panelData.bots) do
-                if type(b) == "table" and (b.session == true or b.status == "working" or b.status == "running") then
-                    botsRunning += 1
+                if type(b) == "table" then
+                    local liveStr = type(b.liveness) == "string" and string.lower(b.liveness) or ""
+                    local statusStr = type(b.status) == "string" and string.lower(b.status) or ""
+                    if b.ended ~= true and liveStr ~= "gone" and statusStr ~= "gone" then
+                        if b.session == true or statusStr == "working" or statusStr == "running" or statusStr == "busy" then
+                            botsRunning += 1
+                        end
+                    end
                 end
             end
         end
@@ -230,7 +236,8 @@ function M.build(
     inspectorRefs: any?,
     panelData: any?,
     focusedGit: gitMod.GitInfo?,
-    focusedPr: gitMod.PrInfo?
+    focusedPr: gitMod.PrInfo?,
+    excludeIds: { [number]: boolean }?
 )
     local runs = {}
     local cols = dockCols or window.cols or 100
@@ -406,7 +413,7 @@ function M.build(
     end
 
     if #runs == 0 then
-        local counts = st.counts(terminal, panesMeta)
+        local counts = st.counts(terminal, panesMeta, excludeIds)
         local summary = (counts.subagents or 0) > 0
             and string.format("%d %s · ↳%d ", counts.total, counts.total == 1 and "pane" or "panes", counts.subagents)
             or string.format("%d %s ", counts.total, counts.total == 1 and "pane" or "panes")

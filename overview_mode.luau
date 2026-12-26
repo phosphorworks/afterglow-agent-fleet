@@ -258,8 +258,14 @@ function M.open(ov: OverviewState, pane: any, terminal: any?, keybinds: any?, co
     }, freshTerm
 end
 
-local function nextAttentionCard(terminal: any, windowId: number?, highlighted: number?, panesMeta: { [number]: st.PaneMeta }): number?
-    local queue = st.attentionQueue(terminal, panesMeta)
+local function nextAttentionCard(
+    terminal: any,
+    windowId: number?,
+    highlighted: number?,
+    panesMeta: { [number]: st.PaneMeta },
+    excludeIds: { [number]: boolean }?
+): number?
+    local queue = st.attentionQueue(terminal, panesMeta, excludeIds)
     local pick: number? = nil
     for _, entry in ipairs(queue) do
         if entry.pane.window == windowId then
@@ -281,7 +287,8 @@ function M.handleKey(
     ev: any,
     panesMeta: { [number]: st.PaneMeta },
     keybinds: any?,
-    config: any?
+    config: any?,
+    excludeIds: { [number]: boolean }?
 ): ({ any }, boolean, string?)
     local key = ev.key
     local pane = ev.pane or (ev.terminal.active_pane ~= 0 and { id = ev.terminal.active_pane } or nil)
@@ -346,7 +353,7 @@ function M.handleKey(
                         elseif cmdName == "diff" then
                             return diff()
                         elseif cmdName == "next-attention" then
-                            local pick = nextAttentionCard(ev.terminal, winId, highlighted, panesMeta)
+                            local pick = nextAttentionCard(ev.terminal, winId, highlighted, panesMeta, excludeIds)
                             local effects = badge(false)
                             if pick then
                                 table.insert(effects, afterglow.overview_move(pane, 0, pick))
@@ -435,7 +442,7 @@ function M.handleKey(
     end
 
     if noMods and (key == "!" or key == "n" or key == "N") then
-        local pick = nextAttentionCard(ev.terminal, winId, highlighted, panesMeta)
+        local pick = nextAttentionCard(ev.terminal, winId, highlighted, panesMeta, excludeIds)
         if pick then
             return { afterglow.overview_move(pane, 0, pick) }, true, nil
         end

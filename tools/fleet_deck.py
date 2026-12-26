@@ -13,6 +13,7 @@ via $AFTERGLOW_RESULT). Displays the fleet dashboard and five full-width views:
 """
 
 import argparse
+import importlib.util
 import json
 import math
 import os
@@ -25,6 +26,21 @@ import termios
 import time
 import tty
 import unicodedata
+
+
+def _load_liveness():
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "liveness.py")
+    if not os.path.isfile(path):
+        return None
+    spec = importlib.util.spec_from_file_location("_agent_fleet_liveness", path)
+    if spec is None or spec.loader is None:
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_LIVENESS = _load_liveness()
 
 # Palette matching Afterglow dark theme roles.
 C_RESET = "\x1b[0m"
@@ -493,11 +509,21 @@ class DeckState:
 
     # ---- Fleet tab ---------------------------------------------------------
 
-    def fleet_all(self):
-        """Every item of the Fleet tab: agent panes, detached sessions and open tasks, attention first."""
+    def fleet_all(self, now=None, proc_root="/proc"):
+        """Every live item of the Fleet tab: agent panes, detached sessions and open tasks, attention first.
+
+        Agents classified as 'gone' (exited, crashed, zombie PID, or stale with no live PID)
+        are automatically pruned, while 'works', 'waits', and 'quiet' agents remain intact.
+        """
         items = []
         for a in safe_list(self.snapshot.get("agents")):
             if not isinstance(a, dict):
+                continue
+            if _LIVENESS is not None:
+                lv = _LIVENESS.classify_agent_record(a, now=now, proc_root=proc_root)
+                if lv == "gone":
+                    continue
+            elif a.get("ended") is True or str(a.get("liveness") or "").lower() == "gone" or str(a.get("state") or "").lower() == "gone":
                 continue
             state = a.get("state") if a.get("state") in STATE_PRIORITY else "idle"
             # An agent with a request waits for the user, also before its pane reports blocked.
@@ -506,6 +532,8 @@ class DeckState:
             items.append({"kind": "agent", "id": str(safe_int(a.get("pane_id"), 0)), "state": state, "raw": a})
         for sess in safe_list(self.snapshot.get("mux_sessions")):
             if not isinstance(sess, dict) or sess.get("attached") or not sess.get("name"):
+                continue
+            if "panes" in sess and safe_int(sess.get("panes"), -1) == 0:
                 continue
             state = "idle"
             for name in ("blocked", "error", "working", "done"):
@@ -1291,7 +1319,14 @@ def _render_bots(state, cols, budget, sty):
         is_sel = idx == cur
         bg = BG_CURSOR if is_sel else BG_MAIN
         cooling = bool(b.get("cooling_down"))
-        active_sess = bool(b.get("session")) or str(b.get("status", "")) in ("working", "running", "busy")
+        if _LIVENESS is not None:
+            bot_rec = dict(b)
+            if "state" not in bot_rec and "status" in bot_rec:
+                bot_rec["state"] = bot_rec.get("status")
+            gone_bot = _LIVENESS.classify_agent_record(bot_rec) == "gone"
+        else:
+            gone_bot = str(b.get("liveness") or "").strip().lower() == "gone" or b.get("ended") is True
+        active_sess = (not gone_bot) and (bool(b.get("session")) or str(b.get("status", "")) in ("working", "running", "busy"))
         icon = "✕" if (cooling or b.get("status") == "error") else ("●" if active_sess else "○")
         st_col = FG_RED if icon == "✕" else (FG_ACCENT if icon == "●" else FG_MUTED)
         name = sanitize(b.get("name") or b.get("bot") or b.get("account") or "bot")

@@ -164,8 +164,14 @@ end
 -- Focuses the next pane that needs attention. With @p enterKeyMode, or while
 -- triage runs, the key mode goes to the window of that pane.
 -- Returns the effects, and whether a pane was chosen.
-function M.jumpNext(triage: TriageState, terminal: any, panesMeta: { [number]: st.PaneMeta }, enterKeyMode: boolean): ({ any }, boolean)
-    local queue = st.attentionQueue(terminal, panesMeta)
+function M.jumpNext(
+    triage: TriageState,
+    terminal: any,
+    panesMeta: { [number]: st.PaneMeta },
+    enterKeyMode: boolean,
+    excludeIds: { [number]: boolean }?
+): ({ any }, boolean)
+    local queue = st.attentionQueue(terminal, panesMeta, excludeIds)
     if #queue == 0 then
         local target = terminal.active_pane ~= 0 and terminal.active_pane or nil
         if target then
@@ -296,7 +302,8 @@ function M.handleKey(
     panesMeta: { [number]: st.PaneMeta },
     config: any,
     requests: reqMod.Store,
-    tick: number
+    tick: number,
+    excludeIds: { [number]: boolean }?
 ): ({ any }, boolean, string?)
     local key = ev.key
     local noMods = not ev.ctrl and not ev.alt and not ev.meta
@@ -314,7 +321,7 @@ function M.handleKey(
     end
 
     if noMods and (key == "Tab" or key == "j" or key == "Down") then
-        local effects = M.jumpNext(triage, ev.terminal, panesMeta, false)
+        local effects = M.jumpNext(triage, ev.terminal, panesMeta, false, excludeIds)
         return effects, true, nil
     end
 
@@ -326,8 +333,8 @@ function M.handleKey(
         if stay then
             return effects, true, followUp
         end
-        if #st.attentionQueue(ev.terminal, panesMeta) > 0 then
-            for _, eff in ipairs(M.jumpNext(triage, ev.terminal, panesMeta, false)) do
+        if #st.attentionQueue(ev.terminal, panesMeta, excludeIds) > 0 then
+            for _, eff in ipairs(M.jumpNext(triage, ev.terminal, panesMeta, false, excludeIds)) do
                 table.insert(effects, eff)
             end
         else

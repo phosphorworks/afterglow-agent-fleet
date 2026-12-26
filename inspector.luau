@@ -6,6 +6,7 @@
 -- what waits for the user in all panes.
 local st = require("state")
 local gitMod = require("git")
+local wtMod = require("worktree")
 local reqMod = require("requests")
 local extMod = require("external")
 local T = st.THEME
@@ -475,7 +476,8 @@ local function buildWorktreesTab(
     gitInfo: gitMod.GitInfo?,
     innerW: number,
     hoveredItem: string?,
-    refs: InspectorRefs
+    refs: InspectorRefs,
+    excludeIds: { [number]: boolean }?
 )
     if not pane or not gitInfo or not gitInfo.is_repo then
         pushBody(withLeftBorder({
@@ -498,21 +500,16 @@ local function buildWorktreesTab(
     pushBody(sectionHeader("WORKTREES", #wts, T.accent))
     for idx, wt in ipairs(wts) do
         if not wt.bare then
-            local cleanWt = string.gsub(wt.path, "/+$", "")
-            local prefix = cleanWt .. "/"
             local matchedPane = nil
             local bestPrio = -1
-            local paneCount = 0
-            for _, p in ipairs(terminal.panes or {}) do
-                local pcwd = type(p.cwd) == "string" and string.gsub(p.cwd, "/+$", "") or ""
-                if pcwd == cleanWt or string.sub(pcwd, 1, #prefix) == prefix then
-                    paneCount += 1
-                    local pState = st.paneState(p, panesMeta[p.id])
-                    local prio = st.PRIORITY[pState] or 0
-                    if p.focused or prio > bestPrio then
-                        matchedPane = p
-                        bestPrio = prio
-                    end
+            local owned = wtMod.panesInWorktree(terminal, wt.path, wts, excludeIds)
+            local paneCount = #owned
+            for _, p in ipairs(owned) do
+                local pState = st.paneState(p, panesMeta[p.id])
+                local prio = st.PRIORITY[pState] or 0
+                if p.focused or prio > bestPrio then
+                    matchedPane = p
+                    bestPrio = prio
                 end
             end
 
@@ -525,7 +522,7 @@ local function buildWorktreesTab(
             local icon = matchedPane and (st.ICON[stateName] or "○") or "◇"
             local iconFg = matchedPane and ((st.COLORS[stateName] and st.COLORS[stateName].text) or T.text_muted) or T.text_subtle
 
-            local cachedWt = gitCache[wt.path]
+            local cachedWt = gitMod.lookupByCwd(gitCache, wt.path)
             local badge = ""
             local badgeFg = T.text_subtle
             if cachedWt and cachedWt.stat ~= "" then
@@ -557,15 +554,23 @@ end
 
 -- The panes that are blocked with no request that the tab can answer: an
 -- agent with no request hook, or a call that the hook withheld.
-function M.blockedWithoutRequest(terminal: any, panesMeta: { [number]: st.PaneMeta }, requests: { reqMod.Request }): { any }
+function M.blockedWithoutRequest(
+    terminal: any,
+    panesMeta: { [number]: st.PaneMeta },
+    requests: { reqMod.Request },
+    excludeIds: { [number]: boolean }?
+): { any }
     local hasRequest: { [number]: boolean } = {}
     for _, req in ipairs(requests) do
         hasRequest[req.pane_id] = true
     end
     local out = {}
     for _, pane in ipairs(terminal.panes or {}) do
+        if excludeIds and excludeIds[pane.id] then
+            continue
+        end
         local meta = panesMeta[pane.id]
-        if meta and not hasRequest[pane.id] and st.effectiveState(meta) == "blocked" then
+        if meta and meta.liveness ~= "gone" and not hasRequest[pane.id] and st.effectiveState(meta) == "blocked" then
             table.insert(out, pane)
         end
     end
@@ -573,9 +578,14 @@ function M.blockedWithoutRequest(terminal: any, panesMeta: { [number]: st.PaneMe
 end
 
 -- How many entries the "Needs you" tab has.
-function M.needsCount(terminal: any, panesMeta: { [number]: st.PaneMeta }, needs: Needs): number
+function M.needsCount(
+    terminal: any,
+    panesMeta: { [number]: st.PaneMeta },
+    needs: Needs,
+    excludeIds: { [number]: boolean }?
+): number
     local merge = needs.merge or M.merge(panesMeta, needs.requests, needs.rows)
-    return #needs.requests + #M.blockedWithoutRequest(terminal, panesMeta, needs.requests) + #needs.rows - merge.count
+    return #needs.requests + #M.blockedWithoutRequest(terminal, panesMeta, needs.requests, excludeIds) + #needs.rows - merge.count
 end
 
 -- A text on as many lines as it needs, or on at most maxLines lines with a cut at the end of the last.
@@ -722,7 +732,8 @@ local function buildNeedsTab(
     panesMeta: { [number]: st.PaneMeta },
     needs: Needs,
     innerW: number,
-    hoveredItem: string?
+    hoveredItem: string?,
+    excludeIds: { [number]: boolean }?
 ): ({ [any]: number }, { [number]: { number } })
     local blockedPal = st.COLORS.blocked
     local any = false
@@ -865,7 +876,7 @@ local function buildNeedsTab(
         pushBody(ruleLine(innerW))
     end
 
-    for _, pane in ipairs(M.blockedWithoutRequest(terminal, panesMeta, needs.requests)) do
+    for _, pane in ipairs(M.blockedWithoutRequest(terminal, panesMeta, needs.requests, excludeIds)) do
         any = true
         local meta = panesMeta[pane.id]
         local item = "need_focus:" .. tostring(pane.id)
@@ -931,7 +942,8 @@ function M.build(
     layoutRows: number?,
     hoveredItem: string?,
     scrollOffset: number,
-    needs: Needs
+    needs: Needs,
+    excludeIds: { [number]: boolean }?
 ): (any, number, InspectorRefs, { [any]: number }?)
     local w = math.max(20, math.min(80, size))
     local innerW = math.max(19, math.min(w, layoutCols or w)) - 1
@@ -941,7 +953,7 @@ function M.build(
     local refs: InspectorRefs = { files = {}, checks = {}, worktrees = {} }
 
     local activePane = window.active_pane ~= 0 and afterglow.panes(terminal, "pane", window.active_pane)[1] or nil
-    local gitInfo = activePane and activePane.cwd and gitCache[activePane.cwd] or nil
+    local gitInfo = activePane and gitMod.lookupByCwd(gitCache, activePane.cwd) or nil
     local prInfo = (gitInfo and gitInfo.is_repo and gitInfo.label ~= "")
             and prCache[gitInfo.repo_root .. "|" .. gitInfo.label]
         or nil
@@ -983,7 +995,7 @@ function M.build(
     addTab("changes", innerW >= 30 and "Chg" or "Δ", chgCount > 0 and (" " .. tostring(chgCount)) or "", T.accent)
     addTab("pr", "PR", prDot ~= "" and (" " .. prDot) or "", prDotFg)
     addTab("worktrees", innerW >= 30 and "WT" or "⎇", wtCount > 1 and (" " .. tostring(wtCount)) or "", T.text_muted)
-    local needsN = M.needsCount(terminal, panesMeta, needs)
+    local needsN = M.needsCount(terminal, panesMeta, needs, excludeIds)
     addTab("needs", "▲", needsN > 0 and (" " .. tostring(needsN)) or "", st.COLORS.blocked.text)
     table.insert(tabRuns, { spacer = true, bg = T.sidebar_bg })
     local refHover = hoveredItem == "insp_refresh"
@@ -1045,9 +1057,9 @@ function M.build(
     elseif tab == "pr" then
         buildPrTab(pushBody, activePane, gitInfo, prInfo, innerW, hoveredItem, refs)
     elseif tab == "needs" then
-        answerRows, cards = buildNeedsTab(pushBody, terminal, panesMeta, needs, innerW, hoveredItem)
+        answerRows, cards = buildNeedsTab(pushBody, terminal, panesMeta, needs, innerW, hoveredItem, excludeIds)
     else
-        buildWorktreesTab(pushBody, terminal, activePane, panesMeta, gitCache, gitInfo, innerW, hoveredItem, refs)
+        buildWorktreesTab(pushBody, terminal, activePane, panesMeta, gitCache, gitInfo, innerW, hoveredItem, refs, excludeIds)
     end
 
     local bodyRows = math.max(0, visibleRows - #lines)

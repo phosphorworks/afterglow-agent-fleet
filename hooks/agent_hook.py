@@ -35,6 +35,7 @@ JSON, then gives the JSON to COMMAND and prints what COMMAND prints.
 """
 
 import base64
+from datetime import datetime, timezone
 import fcntl
 import hashlib
 import json
@@ -763,6 +764,113 @@ class PaneState:
         self.close()
 
 
+def _read_proc_stat(pid, proc_root="/proc"):
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return None
+    try:
+        with open(os.path.join(proc_root, str(pid), "stat"), "r", encoding="utf-8", errors="replace") as fh:
+            raw = fh.read(4096)
+    except OSError:
+        return None
+    lparen = raw.find("(")
+    rparen = raw.rfind(")")
+    if lparen < 0 or rparen <= lparen:
+        return None
+    comm = raw[lparen + 1 : rparen]
+    fields = raw[rparen + 2 :].split()
+    if len(fields) < 20:
+        return None
+    try:
+        return {"pid": pid, "comm": comm, "state": fields[0], "ppid": int(fields[1]), "starttime": int(fields[19])}
+    except ValueError:
+        return None
+
+
+_SHELL_WRAPPERS = frozenset({"sh", "dash", "bash", "zsh", "fish", "ksh", "ash", "env", "timeout", "nice", "nohup"})
+
+
+def _agent_process_info(proc_root="/proc"):
+    info = _read_proc_stat(os.getppid(), proc_root=proc_root)
+    if info is None or info["state"] in ("Z", "X", "x"):
+        return {}
+    for _ in range(4):
+        if info["comm"] not in _SHELL_WRAPPERS:
+            break
+        ppid = info["ppid"]
+        if ppid <= 1 or ppid == info["pid"]:
+            break
+        parent = _read_proc_stat(ppid, proc_root=proc_root)
+        if parent is None or parent["state"] in ("Z", "X", "x"):
+            break
+        info = parent
+    if info["comm"] in _SHELL_WRAPPERS:
+        return {}
+    return {"pid": info["pid"], "comm": info["comm"], "starttime": info["starttime"]}
+
+
+def _afterglow_host_info(proc_root="/proc"):
+    info = _read_proc_stat(os.getppid(), proc_root=proc_root)
+    for _ in range(16):
+        if info is None or info["state"] in ("Z", "X", "x"):
+            return {}
+        if info["comm"] == "afterglow":
+            return {"host_pid": info["pid"], "host_starttime": info["starttime"]}
+        ppid = info["ppid"]
+        if ppid <= 1 or ppid == info["pid"]:
+            return {}
+        info = _read_proc_stat(ppid, proc_root=proc_root)
+    return {}
+
+
+def record_liveness(payload, state="", ended=False, proc_root="/proc"):
+    """Records ground-truth process identity and session log path for this pane."""
+    if not (in_afterglow() and os.environ.get("AFTERGLOW_PANE_ID")):
+        return
+    transcript = ""
+    if isinstance(payload, dict):
+        raw_t = payload.get("transcript_path") or payload.get("transcriptPath") or ""
+        if isinstance(raw_t, str) and os.path.isabs(raw_t) and "\0" not in raw_t:
+            transcript = raw_t
+    proc = _agent_process_info(proc_root=proc_root)
+    host = _afterglow_host_info(proc_root=proc_root)
+    with PaneState("live-") as live:
+        if not live.path:
+            return
+        if not ended:
+            prev_pid = live.data.get("pid")
+            prev_st = live.data.get("starttime")
+            new_session = live.data.get("ended") is True or (
+                bool(proc)
+                and prev_pid is not None
+                and (prev_pid != proc["pid"] or (prev_st is not None and prev_st != proc["starttime"]))
+            )
+            if new_session:
+                live.data.clear()
+        raw_pane = os.environ.get("AFTERGLOW_PANE_ID", "")
+        live.data["pane_id"] = int(raw_pane) if raw_pane.isdigit() else raw_pane
+        live.data["socket"] = os.environ.get("AFTERGLOW_SOCKET", "")
+        if host:
+            live.data["host_pid"] = host["host_pid"]
+            live.data["host_starttime"] = host["host_starttime"]
+        if proc:
+            live.data["pid"] = proc["pid"]
+            live.data["comm"] = proc["comm"]
+            live.data["starttime"] = proc["starttime"]
+        if transcript:
+            live.data["transcript_path"] = transcript
+        if state:
+            live.data["state"] = state
+        live.data["ended"] = bool(ended)
+        live.data["updated_at"] = time.time()
+        live.save()
+
+
+def clear_session_vars():
+    """Clears transient agent user variables when a session ends."""
+    keys = ("agent_name", "agent_step", "agent_progress", "agent_context", "agent_pr", "agent_port")
+    set_user_vars({k: "" for k in keys}, clear=keys)
+
+
 def agy_env_root():
     raw = os.environ.get("ANTIGRAVITY_SOURCE_METADATA", "")
     if not raw:
@@ -822,6 +930,7 @@ def agy_request(payload, sub_id="", sub_name=""):
         if sub_id:
             emit_subagent(["update", sub_id, "blocked", "--name", sub_name, "Allow " + summary])
         else:
+            record_liveness(payload, state="blocked")
             emit_status("blocked", "Allow " + summary, kind="permission")
 
     # After an answer the hook reports nothing more: Agent Fleet marks the pane itself, and the
@@ -850,15 +959,17 @@ def handle_agy(payload, wait=False):
             state.save()
 
     if ev == "PreToolUse":
+        record_liveness(payload, state="working")
         # Without --wait the hook gives no decision: Antigravity reads the output of this event as one.
         return agy_request(payload) if wait else {}
     if ev == "PreInvocation":
         inv = payload.get("invocationNum")
-        if inv is None or inv == 1:
+        if inv is None or (not isinstance(inv, bool) and inv == 0):
             emit_subagent(["clear-finished"])
             set_user_vars(agent_name_var())
             emit_status("working", "Thinking…")
-        return {"injectSteps": [], "terminationBehavior": ""}
+        record_liveness(payload, state="working")
+        return {}
     if ev == "PostToolUse":
         tc = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
         tname = str(tc.get("name") or "")
@@ -875,21 +986,27 @@ def handle_agy(payload, wait=False):
             emit_subagent(["start", sid, role, "Running ({})".format(sub_type)])
             emit_status("working", "Subagent: " + role)
         elif tname == "manage_subagents":
-            act = str(targs.get("action") or "")
+            act = str(targs.get("Action") or targs.get("action") or "")
             if act == "kill_all":
                 emit_subagent(["finish-all", "idle"])
             elif act == "kill":
-                for cid in (targs.get("ConversationIds") or [])[:16]:
-                    emit_subagent(["stop", str(cid), "idle"])
+                cids = targs.get("ConversationIds") if "ConversationIds" in targs else targs.get("conversationIds")
+                if isinstance(cids, list):
+                    for cid in cids[:16]:
+                        emit_subagent(["stop", str(cid), "idle"])
         elif tname == "swarm":
             # One entry for the whole swarm: a run of aglow for each worker
             # would hold the agent for seconds.
-            act = str(targs.get("action") or "")
+            act = str(targs.get("Action") or targs.get("action") or "")
             sname = public(targs.get("name") or "", 32)
             if act == "add" and sname:
                 tasks = targs.get("tasks")
                 n = targs.get("n")
-                count = len(tasks) if isinstance(tasks, list) else (n if isinstance(n, int) and n > 0 else 1)
+                count = (
+                    len(tasks)
+                    if isinstance(tasks, list)
+                    else (n if (not isinstance(n, bool) and isinstance(n, int) and n > 0) else 1)
+                )
                 brief = public(targs.get("brief") or "Swarm worker", 40)
                 emit_subagent(["start", "swarm:" + sname, sname, "{} workers: {}".format(count, brief)])
             elif act == "kill" and sname:
@@ -901,23 +1018,38 @@ def handle_agy(payload, wait=False):
         elif tname:
             emit_status("working", summarize_tool(tname, targs))
         if tname == "run_command":
-            output = payload.get("output") or tc.get("result") or ""
-            set_user_vars(extract_enrichments(str(targs.get("CommandLine") or ""), str(output)[:256 * 1024]))
+            raw_out = payload.get("output") or payload.get("toolResult") or tc.get("result") or ""
+            if isinstance(raw_out, dict):
+                output = "\n".join(str(raw_out.get(k) or "") for k in ("stdout", "stderr", "content", "output"))
+            else:
+                output = raw_out if isinstance(raw_out, str) else ""
+            set_user_vars(extract_enrichments(str(targs.get("CommandLine") or ""), output[:256 * 1024]))
+        record_liveness(payload, state="working")
         return {}
     if ev == "Stop":
         reason = str(payload.get("terminationReason") or "")
         err = str(payload.get("error") or "")
         if reason == "ERROR" or err:
             emit_status("error", err or "The agent stopped with an error")
+            record_liveness(payload, state="error")
         elif reason == "USER_CANCELED":
             emit_subagent(["finish-all", "idle"])
             emit_status("idle")
+            record_liveness(payload, state="idle")
         elif payload.get("fullyIdle") is False:
             emit_status("working", "Waiting for subagents")
+            record_liveness(payload, state="working")
         else:
             emit_subagent(["finish-all", "done", "Done"])
             emit_status("done", "Ready for review")
-        return {"decision": "stop"}
+            record_liveness(payload, state="done")
+        return {}
+    if ev == "SessionEnd":
+        emit_subagent(["clear"])
+        clear_session_vars()
+        emit_status("idle")
+        record_liveness(payload, state="idle", ended=True)
+        return {}
     return {}
 
 
@@ -952,7 +1084,7 @@ def handle_agy_subagent(payload, ev, conv_id, state, wait=False):
         return agy_request(payload, sub_id, sub_name) if wait else {}
     if ev == "PreInvocation":
         emit_subagent(["update", sub_id, "working", "--name", sub_name, "Thinking…"])
-        return {"injectSteps": [], "terminationBehavior": ""}
+        return {}
     if ev == "PostToolUse":
         tc = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
         tname = str(tc.get("name") or "")
@@ -968,7 +1100,10 @@ def handle_agy_subagent(payload, ev, conv_id, state, wait=False):
             emit_subagent(["stop", sub_id, "idle"])
         else:
             emit_subagent(["stop", sub_id, "done", "Done"])
-        return {"decision": "stop"}
+        return {}
+    if ev == "SessionEnd":
+        emit_subagent(["stop", sub_id, "idle"])
+        return {}
     return {}
 
 
@@ -1135,11 +1270,13 @@ def handle_claude(payload, wait=False):
         emit_subagent(["clear-finished"])
         set_user_vars(agent_name_var())
         emit_status("working", "Thinking…")
+        record_liveness(payload, state="working")
     elif event == "PreToolUse" and tool_name:
         if agent_id:
             subagent_update("working", summarize_tool(tool_name, tool_input))
         else:
             emit_status("working", summarize_tool(tool_name, tool_input))
+            record_liveness(payload, state="working")
     elif event == "PermissionRequest":
         is_question = tool_name == "AskUserQuestion"
         # Only a permission request shows the call. A question has its own form, and a plan stays in the terminal.
@@ -1167,6 +1304,7 @@ def handle_claude(payload, wait=False):
                 # Agent Fleet saves the text of a running subagent of a session pane: a question stays out of it.
                 subagent_update("blocked", "Has a question" if is_question and not secret else detail)
             else:
+                record_liveness(payload, state="blocked")
                 emit_status("blocked", detail, kind="question" if is_question else "permission")
 
         decision = None
@@ -1182,6 +1320,8 @@ def handle_claude(payload, wait=False):
         if not reported:
             report_blocked()
         behavior = decision.get("decision") if isinstance(decision, dict) else None
+        if not agent_id and (answers is not None or behavior in ("allow", "deny")):
+            record_liveness(payload, state="working")
         if answers is not None:
             # The whole input goes back with the answers: updatedInput replaces the input.
             updated = dict(tool_input)
@@ -1209,12 +1349,14 @@ def handle_claude(payload, wait=False):
             subagent_update("working", summarize_tool(tool_name, tool_input))
         else:
             emit_status("working", summarize_tool(tool_name, tool_input))
+            record_liveness(payload, state="working")
     elif event == "PostToolUse" and tool_name:
         # After an approval the agent works again: the pane leaves blocked.
         if agent_id:
             subagent_update("working", summarize_tool(tool_name, tool_input))
         else:
             emit_status("working", summarize_tool(tool_name, tool_input))
+            record_liveness(payload, state="working")
         if tool_name in ("Bash", "mcp__afterglow__run", "mcp__afterglow__wait"):
             resp = payload.get("tool_response")
             if isinstance(resp, dict):
@@ -1227,6 +1369,8 @@ def handle_claude(payload, wait=False):
         # idle_prompt comes a while after Stop: the done state of Stop stays.
         ntype = str(payload.get("notification_type") or "")
         if ntype in ("permission_prompt", "elicitation_dialog"):
+            if not agent_id:
+                record_liveness(payload, state="blocked")
             emit_status(
                 "blocked",
                 payload.get("message") or payload.get("title") or "Needs input",
@@ -1241,9 +1385,18 @@ def handle_claude(payload, wait=False):
             emit_subagent(["stop", agent_id, "done", "Done"])
         else:
             emit_status("done", "Ready for review")
+            record_liveness(payload, state="done")
+    elif event == "SessionEnd":
+        if agent_id:
+            emit_subagent(["stop", agent_id, "idle"])
+        else:
+            emit_subagent(["clear"])
+            clear_session_vars()
+            emit_status("idle")
+            record_liveness(payload, state="idle", ended=True)
 
 
-# --- The status line of Claude Code ----------------------------------------------
+# --- The status line of Claude Code and Antigravity -----------------------------
 
 
 def _percent(value):
@@ -1253,27 +1406,147 @@ def _percent(value):
     return str(int(round(value)))
 
 
+def _usage_number(entry):
+    """Extracts a finite used percentage (0..100) from a usage/quota entry dict, or None."""
+    if not isinstance(entry, dict):
+        return None
+    for key in ("used_percentage", "used"):
+        val = entry.get(key)
+        if not isinstance(val, bool) and isinstance(val, (int, float)) and val == val and 0 <= val <= 100:
+            return float(val)
+    rem = entry.get("remaining_fraction")
+    if not isinstance(rem, bool) and isinstance(rem, (int, float)) and rem == rem and 0.0 <= rem <= 1.0:
+        return max(0.0, min(100.0, (1.0 - float(rem)) * 100.0))
+    return None
+
+
+def _reset_epoch(entry):
+    """Parses resets_at / reset_time as Unix seconds text, or ""."""
+    if not isinstance(entry, dict):
+        return ""
+    raw = entry.get("resets_at")
+    if raw is None or raw == "":
+        raw = entry.get("reset_time")
+    if isinstance(raw, bool) or raw is None:
+        return ""
+    if isinstance(raw, (int, float)):
+        if raw != raw or raw <= 0 or raw > 1e15:
+            return ""
+        return str(int(raw // 1000 if raw > 1e11 else raw))
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return ""
+        try:
+            iso = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
+            dt = datetime.fromisoformat(iso)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            sec = int(dt.timestamp())
+            return str(sec) if 0 < sec < 1e11 else ""
+        except (ValueError, OverflowError, OSError):
+            return ""
+    return ""
+
+
+def _record_quota_entry(entry, buckets, take_max=False, default_name=""):
+    if not isinstance(entry, dict):
+        return
+    used = _usage_number(entry)
+    if used is None:
+        return
+    name = ""
+    for key in ("window", "name", "id"):
+        val = entry.get(key)
+        if isinstance(val, str) and val.strip():
+            name = val.strip().lower()
+            break
+    if not name and isinstance(default_name, str):
+        name = default_name.strip().lower()
+    if "hour" in name or "5h" in name:
+        slot = "5h"
+    elif "day" in name or "week" in name or "7d" in name:
+        slot = "7d"
+    else:
+        return
+    reset = _reset_epoch(entry)
+    prev = buckets.get(slot)
+    if (
+        not take_max
+        or prev is None
+        or used > prev[0]
+        or (used == prev[0] and not prev[1] and bool(reset))
+    ):
+        buckets[slot] = (used, reset)
+
+
 def statusline_vars(data):
-    """The user variables of a status line JSON. agent_context is the used part
-    of the context window in percent. agent_limits has one part for each usage
-    window that the JSON gives: "5h:PERCENT:RESET" and "7d:PERCENT:RESET", with
-    the reset time in seconds since the epoch. A field that the JSON does not
-    give leaves its variable out."""
+    """The user variables of a status line or usage JSON (Claude Code, agy usage --json, nocti usage).
+
+    agent_context is the used part of the context window in percent.
+    agent_limits has one part for each usage window that the JSON gives:
+    "5h:PERCENT:RESET" and "7d:PERCENT:RESET", with the reset time in seconds
+    since the epoch. A field that the JSON does not give leaves its variable out.
+    """
+    if not isinstance(data, dict):
+        return {}
     found = {}
-    window = data.get("context_window")
-    context = _percent(window.get("used_percentage")) if isinstance(window, dict) else ""
-    if context:
-        found["agent_context"] = context
+    for ctx_key in ("context_window", "context"):
+        window = data.get(ctx_key)
+        used = _usage_number(window)
+        if used is not None:
+            found["agent_context"] = str(int(round(used)))
+            break
+    if "agent_context" not in found:
+        direct_ctx = _percent(data.get("context_used_percentage"))
+        if direct_ctx:
+            found["agent_context"] = direct_ctx
+
+    buckets = {}
     limits = data.get("rate_limits")
+    sources = [limits] if isinstance(limits, dict) else []
+    sources.append(data)
+    for src in sources:
+        for key, slot in (("five_hour", "5h"), ("seven_day", "7d")):
+            if slot in buckets:
+                continue
+            entry = src.get(key) if isinstance(src, dict) else None
+            used = _usage_number(entry)
+            if used is not None:
+                buckets[slot] = (used, _reset_epoch(entry))
+
+    for list_key in ("quotas", "limits", "windows"):
+        entries = data.get(list_key)
+        if isinstance(entries, list):
+            for entry in entries:
+                _record_quota_entry(entry, buckets, take_max=False)
+        elif isinstance(entries, dict):
+            for key, entry in entries.items():
+                _record_quota_entry(entry, buckets, take_max=False, default_name=key)
+
+    groups = data.get("groups") if isinstance(data.get("groups"), list) else None
+    if groups is None:
+        cmd = data.get("command")
+        cmd_data = cmd.get("data") if isinstance(cmd, dict) else None
+        if isinstance(cmd_data, dict) and isinstance(cmd_data.get("groups"), list):
+            groups = cmd_data.get("groups")
+    if groups is not None:
+        grouped = {}
+        for group in groups:
+            if not isinstance(group, dict):
+                continue
+            group_buckets = group.get("buckets")
+            if isinstance(group_buckets, list):
+                for bucket in group_buckets:
+                    _record_quota_entry(bucket, grouped, take_max=True)
+        for slot, val in grouped.items():
+            buckets[slot] = val
+
     parts = []
-    for key, name in (("five_hour", "5h"), ("seven_day", "7d")):
-        entry = limits.get(key) if isinstance(limits, dict) else None
-        used = _percent(entry.get("used_percentage")) if isinstance(entry, dict) else ""
-        if not used:
-            continue
-        reset = entry.get("resets_at")
-        reset = str(int(reset)) if isinstance(reset, (int, float)) and not isinstance(reset, bool) and 0 < reset < 1e11 else ""
-        parts.append("{}:{}:{}".format(name, used, reset))
+    for slot in ("5h", "7d"):
+        if slot in buckets:
+            used, reset = buckets[slot]
+            parts.append("{}:{}:{}".format(slot, int(round(used)), reset))
     if parts:
         found["agent_limits"] = ",".join(parts)
     return found
@@ -1344,6 +1617,8 @@ def session_start(mode, payload):
                 if state.data.get("root_id") != conv_id:
                     state.data = {"root_id": conv_id}
                     state.save()
+    if not is_subagent:
+        record_liveness(payload, state="idle", ended=False)
 
     parts = []
     if os.environ.get("AFTERGLOW_PANE_ID"):
@@ -1386,7 +1661,7 @@ def main(argv):
         mode = argv[2] if len(argv) > 2 else "auto"
         payload = read_payload()
         if not in_afterglow():
-            if mode == "--agy":
+            if mode == "--agy" or (mode == "auto" and "hookEventName" in payload):
                 print("{}")
             return 0
         session_start(mode, payload)

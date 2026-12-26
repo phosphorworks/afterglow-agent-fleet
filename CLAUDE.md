@@ -30,10 +30,10 @@ Fleet Deck overlay, interactive diff review, task auto-spawning and agent hook w
 | --- | --- |
 | `package.json` | Afterglow package manifest (ID `agent-fleet`), permissions, options, commands and shaders |
 | `init.luau`, `*.luau` | Luau package entry point, dock builders, Fleet Deck launcher, triage, overview and spawn flows |
-| `tools/` | Python helper scripts (`git_probe.py`, `gh_probe.py`, `diff_review.py`, `fleet_deck.py`) |
+| `tools/` | Python helper scripts (`git_probe.py`, `gh_probe.py`, `liveness.py`, `diff_review.py`, `fleet_deck.py`) |
 | `hooks/` | Agent hook scripts and `install-hooks.sh` wrapper installer for `~/.local/bin` |
 | `shaders/` | Bundled `rim` and `overview` GLSL shader packs |
-| `tests/` | Python unit/contract tests (`test_tools.py`, `test_fleet_deck.py`) and nested KWin `hide_tab_smoke.py` |
+| `tests/` | Python unit/contract tests (`test_tools.py`, `test_fleet_deck.py`, `test_liveness.py`) and nested KWin `hide_tab_smoke.py` |
 
 ## Build and test
 
