@@ -89,7 +89,9 @@ export type DeckState = {
     dispatch_serial: number,
     dispatch_manual: boolean,
     tab_scroll: { [number]: number? },
+    tab_scroll_end: { [number]: number? },
     tab_first: { [number]: number },
+    tab_last: { [number]: number },
     sidebar_width: { [number]: number },
     pending_workers: { [string]: PendingWorker },
     -- Live worker pane IDs tracked from spawn results, panel data, and pane vars.
@@ -130,7 +132,9 @@ function M.new(): DeckState
         dispatch_serial = 0,
         dispatch_manual = false,
         tab_scroll = {},
+        tab_scroll_end = {},
         tab_first = {},
+        tab_last = {},
         sidebar_width = {},
         pending_workers = {},
         worker_panes = {},
@@ -219,9 +223,19 @@ function M.pruneWindows(ds: DeckState, liveWin: { [number]: boolean }, livePane:
             ds.tab_scroll[wid] = nil
         end
     end
+    for wid in pairs(ds.tab_scroll_end) do
+        if not liveWin[wid] then
+            ds.tab_scroll_end[wid] = nil
+        end
+    end
     for wid in pairs(ds.tab_first) do
         if not liveWin[wid] then
             ds.tab_first[wid] = nil
+        end
+    end
+    for wid in pairs(ds.tab_last) do
+        if not liveWin[wid] then
+            ds.tab_last[wid] = nil
         end
     end
     for wid in pairs(ds.sidebar_width) do

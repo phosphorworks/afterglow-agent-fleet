@@ -771,9 +771,9 @@ local function flush(out: { any }, terminal: any, limit: number?): number
 
             local tbSpec = nil
             if topbarOn(window.id) then
-                local tbFirst
+                local tbFirst, tbLast
                 local fleetPane = deckMod.dashboardPane(ds, terminal, window.id)
-                tbSpec, tbFirst = topbar.build(
+                tbSpec, tbFirst, tbLast = topbar.build(
                     terminal,
                     window,
                     panesMeta,
@@ -788,12 +788,19 @@ local function flush(out: { any }, terminal: any, limit: number?): number
                     ds.tab_scroll[window.id],
                     config.dashboard == "tab",
                     fleetPane and fleetPane.tab_id or nil,
-                    dashboardIds
+                    dashboardIds,
+                    ds.tab_scroll_end[window.id]
                 )
                 ds.tab_first[window.id] = tbFirst
-                if ds.tab_scroll[window.id] ~= nil then
+                ds.tab_last[window.id] = tbLast
+                if ds.tab_scroll_end[window.id] ~= nil then
+                    ds.tab_scroll[window.id] = tbFirst
+                    ds.tab_scroll_end[window.id] = nil
+                elseif ds.tab_scroll[window.id] ~= nil then
                     ds.tab_scroll[window.id] = tbFirst
                 end
+            else
+                ds.tab_scroll_end[window.id] = nil
             end
             want("w:" .. w .. ":fleet_topbar", tbSpec, anchor, "fleet_topbar")
 
@@ -2133,6 +2140,7 @@ function script.on_pane_closed(ev)
     end
     if ev.pane and ev.pane.window then
         ds.tab_scroll[ev.pane.window] = nil
+        ds.tab_scroll_end[ev.pane.window] = nil
     end
     if triage.current_pane == id then
         triage.current_pane = nil
@@ -2151,6 +2159,7 @@ function script.on_pane_moved(ev)
     deckMod.syncDashboardTabs(ds, ev.terminal)
     if ev.pane and ev.pane.window then
         ds.tab_scroll[ev.pane.window] = nil
+        ds.tab_scroll_end[ev.pane.window] = nil
         if triage.active and triage.current_pane == ev.pane.id then
             triage.window_id = ev.pane.window
         end
@@ -2164,6 +2173,7 @@ end
 function script.on_tab_switch(ev)
     if ev.pane and ev.pane.window then
         ds.tab_scroll[ev.pane.window] = nil
+        ds.tab_scroll_end[ev.pane.window] = nil
     end
     return redraw({}, ev.terminal, true)
 end
@@ -2767,12 +2777,14 @@ function script.on_dock_wheel(ev)
         end
         return redraw({}, ev.terminal, true)
     elseif ev.scope == "window" and ev.dock == "fleet_topbar" then
-        local cur = ds.tab_scroll[ev.window] or ds.tab_first[ev.window] or 1
         local steps = math.max(1, ev.steps or 1)
         if ev.direction == "down" or ev.direction == "right" then
-            ds.tab_scroll[ev.window] = cur + steps
+            local curLast = math.max(1, ds.tab_last[ev.window] or ds.tab_first[ev.window] or 1)
+            ds.tab_scroll_end[ev.window] = curLast + steps
         elseif ev.direction == "up" or ev.direction == "left" then
+            local cur = ds.tab_scroll[ev.window] or ds.tab_first[ev.window] or 1
             ds.tab_scroll[ev.window] = math.max(1, cur - steps)
+            ds.tab_scroll_end[ev.window] = nil
         end
         return redraw({}, ev.terminal, true)
     end
@@ -3215,10 +3227,11 @@ function script.on_dock_click(ev)
     elseif item == "tab_scroll_left" then
         local cur = ds.tab_scroll[ev.window] or ds.tab_first[ev.window] or 1
         ds.tab_scroll[ev.window] = math.max(1, cur - 1)
+        ds.tab_scroll_end[ev.window] = nil
         return redraw(out, ev.terminal, true)
     elseif item == "tab_scroll_right" then
-        local cur = ds.tab_scroll[ev.window] or ds.tab_first[ev.window] or 1
-        ds.tab_scroll[ev.window] = cur + 1
+        local curLast = math.max(1, ds.tab_last[ev.window] or ds.tab_first[ev.window] or 1)
+        ds.tab_scroll_end[ev.window] = curLast + 1
         return redraw(out, ev.terminal, true)
     elseif item == "open_diff" and ev.pane then
         if endModes() then

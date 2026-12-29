@@ -154,7 +154,8 @@ local function tabWidth(index: number, title: string): number
     return 3 + #tostring(index) + 1 + st.displayWidth(title) + 1 + 1
 end
 
--- Returns the dock spec and the clamped 1-based first visible tab index.
+-- Returns the dock spec, the clamped 1-based first visible tab index, and the
+-- last visible tab index.
 function M.build(
     terminal: any,
     window: any,
@@ -170,8 +171,9 @@ function M.build(
     scrollStart: number?,
     fleetPinned: boolean?,
     fleetTab: number?,
-    excludeIds: { [number]: boolean }?
-): (any, number)
+    excludeIds: { [number]: boolean }?,
+    scrollEnd: number?
+): (any, number, number)
     local runs = {}
     local cols = dockCols or window.cols or 100
 
@@ -249,14 +251,25 @@ function M.build(
 
     local first, last = 1, #tabs
     if #tabs > 0 then
-        if scrollStart ~= nil and scrollStart >= 1 then
+        if scrollEnd ~= nil and scrollEnd >= 1 then
+            last = math.clamp(math.floor(scrollEnd), 1, #tabs)
+            first = last
+            while first > 1 and (last - first + 1) < MaxTabs and spanWidth(first - 1, last) <= tabAvail do
+                first -= 1
+            end
+            while last < #tabs and (last - first + 1) < MaxTabs and spanWidth(first, last + 1) <= tabAvail do
+                last += 1
+            end
+        elseif scrollStart ~= nil and scrollStart >= 1 then
             first = math.clamp(math.floor(scrollStart), 1, #tabs)
             last = first
             while last < #tabs and (last - first + 1) < MaxTabs and spanWidth(first, last + 1) <= tabAvail do
                 last += 1
             end
-            while first > 1 and (last - first + 1) < MaxTabs and spanWidth(first - 1, last) <= tabAvail do
-                first -= 1
+            if last == #tabs then
+                while first > 1 and (last - first + 1) < MaxTabs and spanWidth(first - 1, last) <= tabAvail do
+                    first -= 1
+                end
             end
         else
             while last > first and (spanWidth(first, last) > tabAvail or last - first + 1 > MaxTabs) do
@@ -338,7 +351,8 @@ function M.build(
         fill = T.bar_bg,
         lines = { runs },
     },
-        first
+        first,
+        last
 end
 
 return M
