@@ -2,6 +2,7 @@
     "id": "agent-fleet.rim",
     "name": "Agent Fleet Rim",
     "category": "Status",
+    "places": ["pane"],
     "description": "Draws a line at the edge of each agent pane in the theme color of the agent's state: working, blocked, done or error. The line is bright when the state changes and then settles. An idle pane has no line.",
     "author": "afterglow",
     "version": "1.0",

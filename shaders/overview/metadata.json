@@ -2,6 +2,7 @@
     "id": "agent-fleet.overview",
     "name": "Agent Fleet Overview",
     "category": "Overview",
+    "places": ["overview"],
     "description": "In the pane overview, each tab becomes a small picture of its panes, each pane in its real place. The panes stay live and show the status header of each agent. The highlighted pane lifts a little, and its rim and halo carry a gradient of the theme colors.",
     "author": "afterglow",
     "version": "1.0",
